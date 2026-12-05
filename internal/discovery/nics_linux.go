@@ -1,0 +1,357 @@
+//go:build linux
+
+package discovery
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
+)
+
+// DiscoverExternalNICs finds active external Ethernet interfaces suitable for clsact attachment.
+// If explicitNames is non-empty, only those interfaces are returned (if they exist and are Ethernet).
+// Otherwise, auto-detects external physical NICs while avoiding virtual tunnels, loopback,
+// container bridges, and double-counting of VLAN subinterfaces or bond masters/slaves.
+func DiscoverExternalNICs(explicitNames []string) ([]NICInfo, error) {
+	links, err := netlink.LinkList()
+	if err != nil {
+		return nil, fmt.Errorf("list network links: %w", err)
+	}
+
+	if len(explicitNames) > 0 {
+		want := make(map[string]bool, len(explicitNames))
+		for _, n := range explicitNames {
+			n = strings.TrimSpace(n)
+			if n != "" {
+				want[n] = true
+			}
+		}
+		var out []NICInfo
+		for _, l := range links {
+			attrs := l.Attrs()
+			if !want[attrs.Name] {
+				continue
+			}
+			if attrs.EncapType != "ether" {
+				continue
+			}
+			out = append(out, inspectLink(l))
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+		return out, nil
+	}
+
+	// Build index map and identify bond/bridge masters that have physical slaves.
+	byIndex := make(map[int]netlink.Link, len(links))
+	mastersWithPhysSlaves := make(map[int]bool)
+	for _, l := range links {
+		byIndex[l.Attrs().Index] = l
+	}
+	for _, l := range links {
+		attrs := l.Attrs()
+		if attrs.MasterIndex != 0 && attrs.EncapType == "ether" && l.Type() == "device" && !IsVirtualOrExcludedNIC(attrs.Name) {
+			mastersWithPhysSlaves[attrs.MasterIndex] = true
+		}
+	}
+
+	// Collect indices of interfaces used by default routes (IPv4/IPv6).
+	defaultRouteIfaces := detectDefaultRouteIfaces()
+
+	// Cache per-link global IP counts so 3,000+ IP NICs are only queried once per scan.
+	ipCounts := make(map[int]int, len(links))
+	getIPCount := func(l netlink.Link) int {
+		if l == nil {
+			return 0
+		}
+		idx := l.Attrs().Index
+		if c, ok := ipCounts[idx]; ok {
+			return c
+		}
+		c := countGlobalIPs(l)
+		ipCounts[idx] = c
+		return c
+	}
+
+	// Track parent links that carry active VLAN / macvlan / ipvlan subinterfaces (e.g. 1-IP-per-VLAN
+	// servers where the parent physical NIC itself has 0 IPs and all IPs/routes live on ethX.YYY).
+	// Also aggregate child IP counts onto parent for accurate diagnostics.
+	parentHasActiveSub := make(map[int]bool)
+	parentSubIPCount := make(map[int]int)
+	for _, l := range links {
+		lt := l.Type()
+		if lt != "vlan" && lt != "macvlan" && lt != "ipvlan" {
+			continue
+		}
+		attrs := l.Attrs()
+		if attrs.Flags&net.FlagUp == 0 || attrs.ParentIndex == 0 {
+			continue
+		}
+		subIPs := getIPCount(l)
+		if subIPs > 0 || defaultRouteIfaces[attrs.Index] {
+			parentHasActiveSub[attrs.ParentIndex] = true
+			parentSubIPCount[attrs.ParentIndex] += subIPs
+		}
+	}
+
+	selectedIndices := make(map[int]bool)
+	var candidates []netlink.Link
+
+	for _, l := range links {
+		attrs := l.Attrs()
+		if attrs.Flags&net.FlagUp == 0 {
+			continue
+		}
+		if attrs.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if attrs.EncapType != "ether" {
+			continue
+		}
+		if IsVirtualOrExcludedNIC(attrs.Name) {
+			continue
+		}
+
+		// Skip VLAN / macvlan / ipvlan subinterfaces if their parent Ethernet NIC exists;
+		// our eBPF parser handles both hardware-offloaded and inline 802.1Q / QinQ VLAN tags
+		// directly on the parent physical NIC, preventing double-counting and avoiding
+		// attaching hundreds of redundant filters on VLAN-per-IP servers!
+		if (l.Type() == "vlan" || l.Type() == "macvlan" || l.Type() == "ipvlan") && attrs.ParentIndex != 0 {
+			if parent, ok := byIndex[attrs.ParentIndex]; ok && parent.Attrs().EncapType == "ether" {
+				continue
+			}
+		}
+
+		// Skip bond/bridge masters when we will attach to their physical leaf slaves
+		// (leaf slaves actually hold the hardware TX queues and fq qdiscs, whereas bond0 uses noqueue).
+		if (l.Type() == "bond" || l.Type() == "bridge") && mastersWithPhysSlaves[attrs.Index] {
+			continue
+		}
+
+		// Keep physical devices ("device"), bond/team without physical slaves, or interfaces
+		// that carry default routes, global IPs, or active VLAN/macvlan children (including via bond master).
+		isLeafPhys := l.Type() == "device"
+		hasDefault := defaultRouteIfaces[attrs.Index] || (attrs.MasterIndex != 0 && defaultRouteIfaces[attrs.MasterIndex])
+		hasGlobalIP := getIPCount(l) > 0 || (attrs.MasterIndex != 0 && getIPCount(byIndex[attrs.MasterIndex]) > 0)
+		hasActiveSub := parentHasActiveSub[attrs.Index] || (attrs.MasterIndex != 0 && parentHasActiveSub[attrs.MasterIndex])
+
+		if isLeafPhys && (hasDefault || hasGlobalIP || hasActiveSub) {
+			candidates = append(candidates, l)
+			selectedIndices[attrs.Index] = true
+		} else if !isLeafPhys && (l.Type() == "bond" || l.Type() == "vlan") && (hasDefault || hasGlobalIP || hasActiveSub) {
+			candidates = append(candidates, l)
+			selectedIndices[attrs.Index] = true
+		}
+	}
+
+	// Fallback: if nothing had a global IP yet (e.g. early boot DHCP or AnyIP on lo/dummy0),
+	// include any UP non-virtual physical Ethernet device ("device").
+	if len(candidates) == 0 {
+		for _, l := range links {
+			attrs := l.Attrs()
+			if attrs.Flags&net.FlagUp == 0 || attrs.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			if attrs.EncapType == "ether" && l.Type() == "device" && !IsVirtualOrExcludedNIC(attrs.Name) {
+				if !selectedIndices[attrs.Index] {
+					candidates = append(candidates, l)
+					selectedIndices[attrs.Index] = true
+				}
+			}
+		}
+	}
+
+	out := make([]NICInfo, 0, len(candidates))
+	for _, l := range candidates {
+		attrs := l.Attrs()
+		totalIPs := getIPCount(l) + parentSubIPCount[attrs.Index]
+		if attrs.MasterIndex != 0 {
+			totalIPs += parentSubIPCount[attrs.MasterIndex]
+		}
+		info := inspectLinkWithIPCount(l, totalIPs)
+		out = append(out, info)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+func inspectLink(l netlink.Link) NICInfo {
+	return inspectLinkWithIPCount(l, countGlobalIPs(l))
+}
+
+func inspectLinkWithIPCount(l netlink.Link, ipCount int) NICInfo {
+	attrs := l.Attrs()
+	rootQdisc, supportsFQ := InspectRootQdisc(l)
+	return NICInfo{
+		Name:       attrs.Name,
+		Index:      attrs.Index,
+		MTU:        attrs.MTU,
+		RootQdisc:  rootQdisc,
+		SupportsFQ: supportsFQ,
+		IPCount:    ipCount,
+	}
+}
+
+// InspectRootQdisc inspects a link's root qdisc without modifying anything.
+// Returns the root qdisc type name and whether EDT pacing via sch_fq is active
+// (either root is "fq", or root is multi-queue "mq" with "fq" leaf qdiscs).
+func InspectRootQdisc(l netlink.Link) (string, bool) {
+	qdiscs, err := netlink.QdiscList(l)
+	if err != nil {
+		return "unknown", false
+	}
+
+	var rootType string
+	var rootHandle uint32
+	for _, q := range qdiscs {
+		qa := q.Attrs()
+		if qa.Parent == netlink.HANDLE_ROOT {
+			rootType = q.Type()
+			rootHandle = qa.Handle
+			break
+		}
+	}
+	if rootType == "" {
+		return "none", false
+	}
+	if rootType == "fq" {
+		return "fq", true
+	}
+	if rootType == "mq" || rootType == "mqprio" {
+		// Check if child TX-queue qdiscs are fq (standard on multi-queue KVM virtio-net & 10GbE).
+		rootMajor := rootHandle & 0xffff0000
+		fqChildren := 0
+		otherChildren := 0
+		var childName string
+		for _, q := range qdiscs {
+			qa := q.Attrs()
+			if qa.Parent == netlink.HANDLE_ROOT || qa.Parent == netlink.HANDLE_INGRESS {
+				continue
+			}
+			if (qa.Parent & 0xffff0000) == rootMajor {
+				childName = q.Type()
+				if q.Type() == "fq" {
+					fqChildren++
+				} else {
+					otherChildren++
+				}
+			}
+		}
+		if fqChildren > 0 && otherChildren == 0 {
+			return rootType + "+fq", true
+		}
+		if childName != "" {
+			return rootType + "+" + childName, false
+		}
+	}
+	return rootType, false
+}
+
+func detectDefaultRouteIfaces() map[int]bool {
+	res := make(map[int]bool)
+	for _, family := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+		routes, err := netlink.RouteList(nil, family)
+		if err != nil {
+			continue
+		}
+		for _, r := range routes {
+			if r.Dst == nil {
+				if r.LinkIndex > 0 {
+					res[r.LinkIndex] = true
+				}
+				for _, mp := range r.MultiPath {
+					if mp.LinkIndex > 0 {
+						res[mp.LinkIndex] = true
+					}
+				}
+			} else {
+				ones, _ := r.Dst.Mask.Size()
+				if ones == 0 && r.LinkIndex > 0 {
+					res[r.LinkIndex] = true
+				}
+			}
+		}
+	}
+	return res
+}
+
+func countGlobalIPs(l netlink.Link) int {
+	addrs, err := netlink.AddrList(l, netlink.FAMILY_ALL)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, a := range addrs {
+		if a.IP != nil && a.IP.IsGlobalUnicast() {
+			n++
+		}
+	}
+	return n
+}
+
+// CollectSystemInfo gathers kernel, BBR, qdisc, sing-box, SSH, and NIC info for diagnostics.
+func CollectSystemInfo(explicitNICs []string) SystemInfo {
+	var info SystemInfo
+	info.KernelVersion = readKernelVersion()
+	info.CongestionControl = readSysctl("/proc/sys/net/ipv4/tcp_congestion_control")
+	info.DefaultQdisc = readSysctl("/proc/sys/net/core/default_qdisc")
+	info.SingBoxRunning = isProcessRunning("sing-box")
+
+	prot := DetectSSHProtectedPorts()
+	for p := range prot {
+		info.SSHProtectedPorts = append(info.SSHProtectedPorts, p)
+	}
+	sort.Slice(info.SSHProtectedPorts, func(i, j int) bool {
+		return info.SSHProtectedPorts[i] < info.SSHProtectedPorts[j]
+	})
+
+	if nics, err := DiscoverExternalNICs(explicitNICs); err == nil {
+		info.NICs = nics
+	}
+	return info
+}
+
+func readKernelVersion() string {
+	var uts unix.Utsname
+	if err := unix.Uname(&uts); err != nil {
+		return "unknown"
+	}
+	return unix.ByteSliceToString(uts.Release[:])
+}
+
+func readSysctl(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "unknown"
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func isProcessRunning(targetComm string) bool {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if len(name) == 0 || name[0] < '0' || name[0] > '9' {
+			continue
+		}
+		commBytes, err := os.ReadFile(filepath.Join("/proc", name, "comm"))
+		if err != nil {
+			continue
+		}
+		if strings.TrimSpace(string(commBytes)) == targetComm {
+			return true
+		}
+	}
+	return false
+}
