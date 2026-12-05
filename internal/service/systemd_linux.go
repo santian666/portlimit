@@ -102,15 +102,15 @@ func Install() error {
 		return fmt.Errorf("启动服务失败: %w (%s)", err, string(out))
 	}
 
-	// 5. Wait up to 4s for daemon IPC socket to come up.
+	// 5. Wait up to 10s for daemon IPC socket to come up (extra headroom on 2,500+ VLAN hosts).
 	cli := ipc.NewClient(config.DefaultSocketPath)
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 50; i++ {
 		if resp, err := cli.Call(&ipc.Request{Action: ipc.ActionStatus}); err == nil && resp.OK {
 			return nil
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	return errors.New("服务已启动但 4 秒内未响应，请执行 journalctl -u portlimit -n 30 查看详情")
+	return errors.New("服务已启动但 10 秒内未响应，请执行 journalctl -u portlimit -n 30 --no-pager -o cat 查看详情")
 }
 
 // Uninstall cleanly stops & disables systemd auto-start, detaches all kernel eBPF/nftables hooks,

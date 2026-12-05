@@ -33,7 +33,8 @@ type NICAttachment struct {
 // EngineInfo reports runtime status of the active datapath engine.
 type EngineInfo struct {
 	Backend      string          `json:"backend"`       // "ebpf-clsact" | "nftables-fallback" | "stub"
-	ECNSupported bool            `json:"ecn_supported"` // whether kernel supports bpf_skb_ecn_set_ce
+	EDTSupported bool            `json:"edt_supported"` // whether kernel supports skb->tstamp EDT (Linux >= 5.0)
+	ECNSupported bool            `json:"ecn_supported"` // whether kernel supports bpf_skb_ecn_set_ce (Linux >= 5.1)
 	FallbackNote string          `json:"fallback_note,omitempty"`
 	Attachments  []NICAttachment `json:"attachments"`
 }

@@ -16,7 +16,7 @@ import (
 )
 
 // Version is injected at build time or defaults here.
-var Version = "1.0.1"
+var Version = "1.0.2"
 
 // rateLimitedLog suppresses repeated identical warning logs to guarantee zero log explosion.
 type rateLimitedLog struct {
@@ -120,7 +120,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		config.FormatRate(d.cfg.DefaultRateBps, d.cfg.DisplayUnit), d.cfg.PortMin, d.cfg.PortMax)
 
 	portTicker := time.NewTicker(3 * time.Second)
-	nicTicker := time.NewTicker(15 * time.Second)
+	nicTicker := time.NewTicker(30 * time.Second)
 	defer portTicker.Stop()
 	defer nicTicker.Stop()
 

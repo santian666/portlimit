@@ -1,4 +1,4 @@
-VERSION ?= 1.0.1
+VERSION ?= 1.0.2
 LDFLAGS := -s -w -X portlimit/internal/daemon.Version=$(VERSION)
 
 .PHONY: all test vet build-amd64 build-arm64 clean

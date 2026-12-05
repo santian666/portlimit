@@ -43,6 +43,7 @@ func (s *StubEngine) Info() EngineInfo {
 	}
 	return EngineInfo{
 		Backend:      "stub",
+		EDTSupported: true,
 		ECNSupported: true,
 		Attachments:  atts,
 	}

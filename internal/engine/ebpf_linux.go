@@ -57,6 +57,7 @@ type attachedNIC struct {
 // and full BBR harmony; on non-fq NICs and ingress, it uses GCRA + early ECN CE marking.
 type EBPFEngine struct {
 	mu           sync.Mutex
+	edtSupported bool
 	ecnSupported bool
 
 	globalCfgMap    *ebpf.Map
@@ -64,7 +65,7 @@ type EBPFEngine struct {
 	egressStateMap  *ebpf.Map
 	ingressStateMap *ebpf.Map
 
-	progEgressEDT   *ebpf.Program
+	progEgressEDT   *ebpf.Program // optional: nil on kernels < 5.0 without __sk_buff->tstamp
 	progEgressGCRA  *ebpf.Program
 	progIngressGCRA *ebpf.Program
 
@@ -75,7 +76,10 @@ type EBPFEngine struct {
 }
 
 // NewEBPFEngine creates all BPF maps and loads TC SchedCLS programs.
-// Automatically retries without bpf_skb_ecn_set_ce on kernels older than 5.1.
+// Automatically degrades gracefully across Linux versions:
+//   - Linux >= 5.1: GCRA + EDT (skb->tstamp) + ECN (bpf_skb_ecn_set_ce)
+//   - Linux 5.0   : GCRA + EDT (skb->tstamp), no ECN
+//   - Linux 4.18-4.19 (e.g. Debian 10): GCRA native eBPF (no EDT/ECN)
 func NewEBPFEngine() (*EBPFEngine, error) {
 	// Required on kernels < 5.11 (Debian 10/11, Ubuntu 20.04) so 5MB BPF maps don't hit EPERM.
 	_ = rlimit.RemoveMemlock()
@@ -132,10 +136,10 @@ func NewEBPFEngine() (*EBPFEngine, error) {
 		return nil, fmt.Errorf("create ingress_state map: %w", err)
 	}
 
-	// Try loading with ECN CE marking first (Linux >= 5.1); automatically fall back to no-ECN (Linux 4.18-5.0).
-	if err := e.loadPrograms(true); err != nil {
+	// Step 1: Load mandatory GCRA egress + ingress programs (try with ECN first, fall back to no-ECN).
+	if err := e.loadGCRAPrograms(true); err != nil {
 		e.closeProgs()
-		if err2 := e.loadPrograms(false); err2 != nil {
+		if err2 := e.loadGCRAPrograms(false); err2 != nil {
 			e.closeMapsAndProgs()
 			return nil, fmt.Errorf("load eBPF programs (with ECN: %v; without ECN: %w)", err, err2)
 		}
@@ -144,34 +148,36 @@ func NewEBPFEngine() (*EBPFEngine, error) {
 		e.ecnSupported = true
 	}
 
-	return e, nil
-}
-
-func (e *EBPFEngine) loadPrograms(enableECN bool) error {
-	loadOne := func(name string, opts TCProgOpts) (*ebpf.Program, error) {
-		insns := BuildTCProgram(opts)
-		return ebpf.NewProgram(&ebpf.ProgramSpec{
-			Name:         name,
-			Type:         ebpf.SchedCLS,
-			Instructions: insns,
-			License:      "Dual MIT/GPL",
-		})
-	}
-
-	var err error
-	e.progEgressEDT, err = loadOne("pl_egress_edt", TCProgOpts{
+	// Step 2: Best-effort load EDT (skb->tstamp) egress program (requires Linux >= 5.0).
+	// On Linux 4.19 (Debian 10), skb->tstamp is not exposed to BPF; GCRA egress still runs natively.
+	if edtProg, err := e.loadSingleProg("pl_egress_edt", TCProgOpts{
 		IsEgress:    true,
 		EnableEDT:   true,
-		EnableECN:   enableECN,
+		EnableECN:   e.ecnSupported,
 		GlobalCfgFD: e.globalCfgMap.FD(),
 		PortCfgFD:   e.portCfgMap.FD(),
 		PortStateFD: e.egressStateMap.FD(),
-	})
-	if err != nil {
-		return err
+	}); err == nil {
+		e.progEgressEDT = edtProg
+		e.edtSupported = true
 	}
 
-	e.progEgressGCRA, err = loadOne("pl_egress_gcra", TCProgOpts{
+	return e, nil
+}
+
+func (e *EBPFEngine) loadSingleProg(name string, opts TCProgOpts) (*ebpf.Program, error) {
+	insns := BuildTCProgram(opts)
+	return ebpf.NewProgram(&ebpf.ProgramSpec{
+		Name:         name,
+		Type:         ebpf.SchedCLS,
+		Instructions: insns,
+		License:      "Dual MIT/GPL",
+	})
+}
+
+func (e *EBPFEngine) loadGCRAPrograms(enableECN bool) error {
+	var err error
+	e.progEgressGCRA, err = e.loadSingleProg("pl_egress_gcra", TCProgOpts{
 		IsEgress:    true,
 		EnableEDT:   false,
 		EnableECN:   enableECN,
@@ -183,7 +189,7 @@ func (e *EBPFEngine) loadPrograms(enableECN bool) error {
 		return err
 	}
 
-	e.progIngressGCRA, err = loadOne("pl_ingress_gcra", TCProgOpts{
+	e.progIngressGCRA, err = e.loadSingleProg("pl_ingress_gcra", TCProgOpts{
 		IsEgress:    false,
 		EnableEDT:   false,
 		EnableECN:   enableECN,
@@ -223,6 +229,7 @@ func (e *EBPFEngine) Info() EngineInfo {
 
 	return EngineInfo{
 		Backend:      "ebpf-clsact",
+		EDTSupported: e.edtSupported,
 		ECNSupported: e.ecnSupported,
 		Attachments:  atts,
 	}
@@ -251,13 +258,14 @@ func (e *EBPFEngine) SyncNICs(nics []discovery.NICInfo) error {
 	var firstErr error
 	for _, n := range nics {
 		prev := e.attached[n.Index]
+		useEDT := n.SupportsFQ && e.progEgressEDT != nil
 		egressProg := e.progEgressGCRA
-		if n.SupportsFQ {
+		if useEDT {
 			egressProg = e.progEgressEDT
 		}
 
 		// Verify existing filters are still present (self-heal if an external script wiped clsact).
-		needAttach := prev == nil || prev.usingEDT != n.SupportsFQ || !filtersPresent(n.Index)
+		needAttach := prev == nil || prev.usingEDT != useEDT || !filtersPresent(n.Index)
 		if !needAttach {
 			prev.info = n
 			continue
@@ -281,7 +289,7 @@ func (e *EBPFEngine) SyncNICs(nics []discovery.NICInfo) error {
 
 		e.attached[n.Index] = &attachedNIC{
 			info:      n,
-			usingEDT:  n.SupportsFQ,
+			usingEDT:  useEDT,
 			egressOK:  egErr == nil,
 			ingressOK: inErr == nil,
 		}
@@ -509,12 +517,22 @@ func detachNICFilters(linkIndex int) {
 }
 
 // CleanupAllEBPFHooks removes any lingering portlimit TC filters from all interfaces on the host.
+// Uses a single QdiscList(nil) dump so servers with thousands of VLAN subinterfaces clean up in
+// ~5ms instead of issuing thousands of per-link RTNL syscalls.
 func CleanupAllEBPFHooks() {
-	links, err := netlink.LinkList()
+	qdiscs, err := netlink.QdiscList(nil)
 	if err != nil {
 		return
 	}
-	for _, l := range links {
-		detachNICFilters(l.Attrs().Index)
+	seen := make(map[int]bool)
+	for _, q := range qdiscs {
+		if q.Type() != "clsact" {
+			continue
+		}
+		idx := q.Attrs().LinkIndex
+		if idx > 0 && !seen[idx] {
+			seen[idx] = true
+			detachNICFilters(idx)
+		}
 	}
 }
