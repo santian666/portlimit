@@ -95,6 +95,22 @@ func TestEffectiveRate(t *testing.T) {
 	}
 }
 
+func TestDefaultFactorySettings(t *testing.T) {
+	cfg := Default()
+	if cfg.DefaultRateBps != 3_750_000 {
+		t.Fatalf("DefaultRateBps = %d, want 3750000 (30 Mbps / 3.75 MB/s)", cfg.DefaultRateBps)
+	}
+	if cfg.DisplayUnit != UnitMbps {
+		t.Fatalf("DisplayUnit = %q, want %q", cfg.DisplayUnit, UnitMbps)
+	}
+	if cfg.Mode != ModeRange {
+		t.Fatalf("Mode = %q, want %q", cfg.Mode, ModeRange)
+	}
+	if cfg.PortMin != 10000 || cfg.PortMax != 60000 {
+		t.Fatalf("Port range = %d-%d, want 10000-60000", cfg.PortMin, cfg.PortMax)
+	}
+}
+
 func TestSaveAndLoad(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")

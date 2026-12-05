@@ -43,7 +43,7 @@ func main() {
 		}
 		fmt.Println("✓ portlimit 安装并启动成功！")
 		fmt.Println("  - 开机自启动: 已启用 (systemd portlimit.service)")
-		fmt.Println("  - 默认控速  : 10000-60000 端口，默认每端口 30 MB/s (240 Mbps)")
+		fmt.Println("  - 默认控速  : 10000-60000 端口，默认每端口 30.0 Mbps (3.75 MB/s)")
 		fmt.Println("  - 管理面板  : 直接输入 pt (或 portlimit) 即可打开")
 	case "uninstall":
 		force := len(args) > 0 && (args[0] == "-y" || args[0] == "--yes")
@@ -197,7 +197,7 @@ func currentUnit() string {
 	if err == nil && resp.OK && resp.Status != nil {
 		return resp.Status.Config.DisplayUnit
 	}
-	return config.UnitMBps
+	return config.UnitMbps
 }
 
 func cliSetPort(args []string) {
@@ -267,19 +267,19 @@ func cliClear(args []string) {
 }
 
 func printUsage() {
-	fmt.Println(`PortLimit (快捷命令: pt) - Debian/Ubuntu 高性能低开销 eBPF 端口限速工具 (专为 sing-box / 多IP站群优化)
+	fmt.Println(`PortLimit (快捷命令: pt) - Debian/Ubuntu 高性能低开销 eBPF 端口限速工具
 
 用法 (pt 与 portlimit 完全等价):
   pt                          打开交互式管理面板
-  pt install                  安装并启用开机自启动 (默认 10000-60000 每端口 30 MB/s)
+  pt install                  安装并启用开机自启动 (默认 10000-60000 每端口 30 Mbps / 3.75 MB/s)
   pt uninstall [-y]           彻底卸载软件、服务与内核规则
   pt status                   查看当前运行状态
   pt ports                    查看活跃端口与实时速率
   pt set <端口> <速率>         设置单个端口限速 (例: pt set 20001 50, 0=不限速)
-  pt range <a-b> <速率>        批量设置端口段限速 (例: pt range 10000-20000 10MB/s)
-  pt default <速率>            修改默认单端口限速 (例: pt default 30MB/s)
+  pt range <a-b> <速率>        批量设置端口段限速 (例: pt range 10000-20000 20Mbps)
+  pt default <速率>            修改默认单端口限速 (例: pt default 30Mbps)
   pt clear <端口|a-b|all>      清除自定义规则恢复默认
   pt pause                    暂停全部限速 (内核微秒级即时放行)
   pt resume                   恢复限速
-  pt diag                     查看内核、BBR、网卡队列(fq)与 sing-box 兼容诊断`)
+  pt diag                     查看内核、BBR、网卡队列(fq)与兼容诊断`)
 }

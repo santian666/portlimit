@@ -76,7 +76,7 @@ func (p *Panel) Run() error {
 			fmt.Fprintln(p.out, p.c(ansiCyan+ansiBold, "================ PortLimit 端口限速管理面板 ================"))
 			fmt.Fprintln(p.out, p.c(ansiRed, "后台服务未运行或无法连接:"))
 			fmt.Fprintf(p.out, "  %v\n\n", err)
-			fmt.Fprintln(p.out, "  [1] 立即安装并启动后台服务 (默认 10000-60000 每端口 30 MB/s)")
+			fmt.Fprintln(p.out, "  [1] 立即安装并启动后台服务 (默认 10000-60000 每端口 30 Mbps / 3.75 MB/s)")
 			fmt.Fprintln(p.out, "  [9] 卸载软件 (清理残留服务与规则)")
 			fmt.Fprintln(p.out, "  [0] 退出面板")
 			choice, ok := p.readLine("\n请选择 [0-9]: ")
@@ -89,7 +89,7 @@ func (p *Panel) Run() error {
 				if err := service.Install(); err != nil {
 					fmt.Fprintln(p.out, p.c(ansiRed, "安装失败: "+err.Error()))
 				} else {
-					fmt.Fprintln(p.out, p.c(ansiGreen, "安装成功！已开启开机自启动，默认每端口限速 30 MB/s。"))
+					fmt.Fprintln(p.out, p.c(ansiGreen, "安装成功！已开启开机自启动，默认每端口限速 30.0 Mbps (3.75 MB/s)。"))
 				}
 				p.pausePrompt()
 			case "9":
@@ -390,9 +390,9 @@ func (p *Panel) menuDefaultAndUnit(cfg *config.Config) {
 	fmt.Fprintln(p.out, "")
 	fmt.Fprintf(p.out, "  当前默认单端口限速: %s\n", config.FormatRate(cfg.DefaultRateBps, cfg.DisplayUnit))
 	fmt.Fprintf(p.out, "  当前显示/输入单位 : %s (1 MB/s = 8 Mbps)\n\n", cfg.DisplayUnit)
-	fmt.Fprintln(p.out, "  [1] 修改默认限速值 (例如 30, 50MB/s, 100Mbps, 0=默认不限速)")
-	fmt.Fprintln(p.out, "  [2] 切换显示/输入单位为 MB/s (字节/秒，默认)")
-	fmt.Fprintln(p.out, "  [3] 切换显示/输入单位为 Mbps (兆带宽/比特每秒)")
+	fmt.Fprintln(p.out, "  [1] 修改默认限速值 (例如 30, 50Mbps, 10MB/s, 0=默认不限速)")
+	fmt.Fprintln(p.out, "  [2] 切换显示/输入单位为 MB/s (字节/秒)")
+	fmt.Fprintln(p.out, "  [3] 切换显示/输入单位为 Mbps (兆带宽/比特每秒，默认)")
 	fmt.Fprintln(p.out, "  [0] 返回")
 
 	ch, ok := p.readLine("\n请选择: ")

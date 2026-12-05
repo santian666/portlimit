@@ -21,8 +21,8 @@ const (
 	DefaultPortMin uint16 = 10000
 	DefaultPortMax uint16 = 60000
 
-	// DefaultRateBytesPerSec is 30 MB/s (30,000,000 bytes/sec = 240 Mbps).
-	DefaultRateBytesPerSec uint64 = 30 * 1_000_000
+	// DefaultRateBytesPerSec is 30 Mbps (3,750,000 bytes/sec = 3.75 MB/s).
+	DefaultRateBytesPerSec uint64 = 3_750_000
 
 	// MinNonZeroRateBps prevents accidental self-DoS with ultra-tiny limits.
 	MinNonZeroRateBps uint64 = 10 * 1_000 // 10 KB/s
@@ -67,7 +67,7 @@ func Default() *Config {
 		PortMin:        DefaultPortMin,
 		PortMax:        DefaultPortMax,
 		DefaultRateBps: DefaultRateBytesPerSec,
-		DisplayUnit:    UnitMBps,
+		DisplayUnit:    UnitMbps,
 		Direction:      DirBoth,
 		Mode:           ModeRange,
 		HorizonMs:      DefaultHorizonMs,
@@ -109,7 +109,7 @@ func (c *Config) Normalize() {
 		c.DefaultRateBps = MaxRateBps
 	}
 	if c.DisplayUnit != UnitMBps && c.DisplayUnit != UnitMbps {
-		c.DisplayUnit = UnitMBps
+		c.DisplayUnit = UnitMbps
 	}
 	switch c.Direction {
 	case DirBoth, DirEgress, DirIngress:
