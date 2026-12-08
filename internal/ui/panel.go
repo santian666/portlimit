@@ -322,11 +322,27 @@ func (p *Panel) WatchLive() {
 	_, _, _ = p.watchPortsLive(0, 25, true)
 }
 
+func liveBodyRows(maxRows int) int {
+	rows := terminalRows()
+	// Reserve 10 lines for fixed top header (7 lines) + fixed footer/prompt (3 lines) so
+	// the terminal NEVER scrolls vertically during 1-second in-place redraws.
+	avail := rows - 10
+	if avail < 5 {
+		avail = 5
+	}
+	if avail > maxRows {
+		avail = maxRows
+	}
+	return avail
+}
+
 func (p *Panel) watchPortsLive(page, pageSize int, sortByTraffic bool) (string, bool, *ipc.StatusData) {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
 	var lastStatus *ipc.StatusData
+	firstFrame := true
+
 	draw := func() bool {
 		st, ok := p.fetchStatus()
 		if !ok {
@@ -334,9 +350,31 @@ func (p *Panel) watchPortsLive(page, pageSize int, sortByTraffic bool) (string, 
 		}
 		lastStatus = st
 		ports := sortPorts(st.Ports, sortByTraffic)
-		p.clearScreen()
-		p.renderPortsTable(st, ports, page, pageSize, sortByTraffic, true)
-		fmt.Fprint(p.out, "\n  "+p.c(ansiGreen, "● 1秒实时自动刷新中")+" — "+p.c(ansiDim, "按回车暂停操作(翻页/排序/返回)，或直接输入端口号+回车调速: "))
+		fitRows := liveBodyRows(pageSize)
+
+		// Build the entire fixed-height frame in memory and flush in ONE atomic Write():
+		// - Fit body rows to actual terminal height so the screen NEVER scrolls vertically
+		// - Clear screen only on the very first frame (never \033[2J on ticks!)
+		// - On every subsequent 1s tick, jump cursor home (\033[H) and overwrite in-place
+		//   with per-line \033[K + DEC synchronized update (\033[?2026h...\033[?2026l).
+		// Result: fixed top/bottom chrome with ZERO flicker over SSH.
+		var b strings.Builder
+		b.Grow(4096)
+		if !p.noColor {
+			b.WriteString("\033[?2026h\033[?25l")
+			if firstFrame {
+				b.WriteString("\033[2J\033[H")
+				firstFrame = false
+			} else {
+				b.WriteString("\033[H")
+			}
+		}
+		p.writePortsTable(&b, st, ports, page, fitRows, sortByTraffic, true)
+		b.WriteString("  " + p.c(ansiGreen, "● 1秒实时刷新中") + " — " + p.c(ansiDim, "按回车暂停操作(翻页/排序/返回)，或直接输入端口号+回车调速: "))
+		if !p.noColor {
+			b.WriteString("\033[K\033[J\033[?25h\033[?2026l")
+		}
+		_, _ = io.WriteString(p.out, b.String())
 		return true
 	}
 
@@ -420,22 +458,42 @@ func FormatPortsTableRow(pv ipc.PortLiveView, tag string, unit string) string {
 }
 
 func (p *Panel) renderPortsTable(st *ipc.StatusData, ports []ipc.PortLiveView, page, pageSize int, sortByTraffic, liveMode bool) {
+	var b strings.Builder
+	b.Grow(4096)
+	p.writePortsTable(&b, st, ports, page, pageSize, sortByTraffic, liveMode)
+	_, _ = io.WriteString(p.out, b.String())
+}
+
+func (p *Panel) writePortsTable(b *strings.Builder, st *ipc.StatusData, ports []ipc.PortLiveView, page, pageSize int, sortByTraffic, liveMode bool) {
+	eol := "\n"
+	if !p.noColor {
+		eol = "\033[K\n"
+	}
+	writeln := func(s string) {
+		b.WriteString(s)
+		b.WriteString(eol)
+	}
+
 	unit := st.Config.DisplayUnit
 	title := "======================= 活跃端口与实时速率 ======================="
 	if liveMode {
 		title = "================= 活跃端口实时监控 (1秒自动刷新) ================="
 	}
-	fmt.Fprintln(p.out, p.c(ansiCyan+ansiBold, title))
-	fmt.Fprintf(p.out, "  时间: %s | 总出站(下载): %s | 总入站(上传): %s\n",
+	writeln(p.c(ansiCyan+ansiBold, title))
+	writeln(fmt.Sprintf("  时间: %s | 总出站(下载): %s | 总入站(上传): %s",
 		time.Now().Format("15:04:05"),
 		p.c(ansiCyan, config.FormatLiveRate(st.TotalTxRateBps, unit)),
-		p.c(ansiCyan, config.FormatLiveRate(st.TotalRxRateBps, unit)))
+		p.c(ansiCyan, config.FormatLiveRate(st.TotalRxRateBps, unit))))
 	if st.Config.Mode == config.ModeRange {
-		fmt.Fprintf(p.out, "  模式: 全范围 %d-%d (共 %d 端口内核限速生效 | 活跃监听 %d)\n",
-			st.Config.PortMin, st.Config.PortMax, st.ActiveLimitedCnt, st.ListeningInRange)
+		writeln(fmt.Sprintf("  模式: 全范围 %d-%d (共 %d 端口内核限速生效 | 活跃监听 %d)",
+			st.Config.PortMin, st.Config.PortMax, st.ActiveLimitedCnt, st.ListeningInRange))
+	} else {
+		writeln(fmt.Sprintf("  模式: 智能监听 %d-%d (已控速 %d | 活跃监听 %d)",
+			st.Config.PortMin, st.Config.PortMax, st.ActiveLimitedCnt, st.ListeningInRange))
 	}
 	if len(ports) == 0 {
-		fmt.Fprintf(p.out, "\n  当前未在 %d-%d 范围内检测到外部监听端口，也没有自定义规则。\n", st.Config.PortMin, st.Config.PortMax)
+		writeln("")
+		writeln(fmt.Sprintf("  当前未在 %d-%d 范围内检测到外部监听端口，也没有自定义规则。", st.Config.PortMin, st.Config.PortMax))
 		return
 	}
 
@@ -450,10 +508,11 @@ func (p *Panel) renderPortsTable(st *ipc.StatusData, ports []ipc.PortLiveView, p
 	}
 
 	hdr, sep := FormatPortsTableHeader()
-	fmt.Fprintln(p.out, "")
-	fmt.Fprintln(p.out, p.c(ansiBold, hdr))
-	fmt.Fprintln(p.out, p.c(ansiDim, sep))
+	writeln("")
+	writeln(p.c(ansiBold, hdr))
+	writeln(p.c(ansiDim, sep))
 
+	rendered := 0
 	for _, pv := range ports[start:end] {
 		tag := "默认监听"
 		if pv.SSHProtected {
@@ -467,15 +526,24 @@ func (p *Panel) renderPortsTable(st *ipc.StatusData, ports []ipc.PortLiveView, p
 				tag = p.c(ansiDim, "自定义(未听)")
 			}
 		}
-		fmt.Fprintln(p.out, FormatPortsTableRow(pv, tag, unit))
+		writeln(FormatPortsTableRow(pv, tag, unit))
+		rendered++
+	}
+	// Keep fixed body height during live mode so the footer stays anchored at the exact same row.
+	if liveMode {
+		for rendered < pageSize {
+			writeln("")
+			rendered++
+		}
 	}
 
 	sortLabel := "按端口号"
 	if sortByTraffic {
 		sortLabel = "按实时流量(高→低)"
 	}
-	fmt.Fprintf(p.out, "\n  第 %d/%d 页 (共 %d 个活跃/自定义端口 | 排序: %s)\n",
-		page+1, totalPages, len(ports), sortLabel)
+	writeln("")
+	writeln(fmt.Sprintf("  第 %d/%d 页 (共 %d 个活跃/自定义端口 | 排序: %s)",
+		page+1, totalPages, len(ports), sortLabel))
 }
 
 func (p *Panel) promptRateForPort(port uint16, cfg *config.Config) {

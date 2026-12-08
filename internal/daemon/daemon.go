@@ -16,7 +16,7 @@ import (
 )
 
 // Version is injected at build time or defaults here.
-var Version = "1.0.5"
+var Version = "1.0.6"
 
 // rateLimitedLog suppresses repeated identical warning logs to guarantee zero log explosion.
 type rateLimitedLog struct {
