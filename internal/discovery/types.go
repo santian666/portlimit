@@ -155,6 +155,29 @@ func ParseSSHDConfigPorts(r io.Reader) []uint16 {
 	return ports
 }
 
+// ShouldSyncNICRootToFQ decides whether portlimit should refresh a NIC's root qdisc to match
+// the host's net.core.default_qdisc=fq setting.
+//
+// Linux does NOT automatically replace already-attached fq_codel / mq+fq_codel qdiscs when a
+// deploy script runs `sysctl -w net.core.default_qdisc=fq`. We ONLY refresh when:
+//   1. The host already configured net.core.default_qdisc == "fq", AND
+//   2. The NIC is still on a stock default qdisc (fq_codel, pfifo_fast, mq+fq_codel, mq+pfifo_fast).
+//
+// Custom QoS/network optimization qdiscs (e.g. cake, htb, fq_pie, mqprio) are NEVER touched.
+func ShouldSyncNICRootToFQ(defaultQdisc string, nic NICInfo) (shouldSync bool, useMQ bool) {
+	if strings.TrimSpace(defaultQdisc) != "fq" || nic.SupportsFQ {
+		return false, false
+	}
+	switch nic.RootQdisc {
+	case "mq", "mq+fq_codel", "mq+pfifo_fast":
+		return true, true
+	case "fq_codel", "pfifo_fast":
+		return true, false
+	default:
+		return false, false
+	}
+}
+
 // IsVirtualOrExcludedNIC returns true if an interface name should not be attached by auto-discovery.
 // We intentionally skip loopback, tunnels (sing-box tun, WireGuard, Tailscale), container bridges,
 // veth pairs, dummy interfaces (often used for /24 AnyIP while traffic exits via physical NIC), and ifb.

@@ -588,8 +588,8 @@ func PrintDiagnostics(w io.Writer, d *ipc.DiagnosticsData) {
 	if hasNonFQ && d.Engine.Backend == "ebpf-clsact" && d.Engine.EDTSupported {
 		fmt.Fprintln(w, "\n  [优化建议] 检测到部分网卡根队列不是 fq (我们不会强行覆盖你的队列设置)。")
 		fmt.Fprintln(w, "             当前已自动启用 GCRA 平滑令牌桶 + ECN 标记限速，同样安全稳定。")
-		fmt.Fprintln(w, "             如果你希望升级为 BBR+fq 的 EDT 零丢包时间轴限速，可自行执行:")
-		fmt.Fprintln(w, "             tc qdisc replace dev <网卡名> root fq  (portlimit 会在 30 秒内自动识别并无感切换为 EDT 模式)")
+		fmt.Fprintln(w, "             如果你希望升级为 BBR+fq 的 EDT 零丢包时间轴限速，可执行:")
+		fmt.Fprintln(w, "             sysctl -w net.core.default_qdisc=fq  (portlimit 会在 30 秒内自动同步物理网卡为 mq+fq / fq 并切换为 EDT)")
 	} else if d.Engine.Backend == "ebpf-clsact" && !d.Engine.EDTSupported {
 		fmt.Fprintln(w, "\n  [内核说明] 当前内核版本 < 5.0 (不支持 BPF skb->tstamp)，已自动运行原生 eBPF GCRA 平滑令牌桶模式，")
 		fmt.Fprintln(w, "             出站 UDP 同样采用 TC_ACT_STOLEN 无损消费，与 sing-box 及千级 VLAN 完全兼容。")

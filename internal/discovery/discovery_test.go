@@ -64,3 +64,29 @@ func TestIsVirtualOrExcludedNIC(t *testing.T) {
 		}
 	}
 }
+
+func TestShouldSyncNICRootToFQ(t *testing.T) {
+	cases := []struct {
+		name         string
+		defaultQdisc string
+		nic          NICInfo
+		wantSync     bool
+		wantMQ       bool
+	}{
+		{"fq_default_on_mq_fq_codel", "fq", NICInfo{RootQdisc: "mq+fq_codel", SupportsFQ: false}, true, true},
+		{"fq_default_on_mq_pfifo", "fq", NICInfo{RootQdisc: "mq+pfifo_fast", SupportsFQ: false}, true, true},
+		{"fq_default_on_fq_codel", "fq", NICInfo{RootQdisc: "fq_codel", SupportsFQ: false}, true, false},
+		{"fq_default_on_pfifo", "fq", NICInfo{RootQdisc: "pfifo_fast", SupportsFQ: false}, true, false},
+		{"already_fq", "fq", NICInfo{RootQdisc: "fq", SupportsFQ: true}, false, false},
+		{"already_mq_fq", "fq", NICInfo{RootQdisc: "mq+fq", SupportsFQ: true}, false, false},
+		{"custom_cake_never_touched", "fq", NICInfo{RootQdisc: "cake", SupportsFQ: false}, false, false},
+		{"custom_htb_never_touched", "fq", NICInfo{RootQdisc: "htb", SupportsFQ: false}, false, false},
+		{"default_not_fq", "fq_codel", NICInfo{RootQdisc: "fq_codel", SupportsFQ: false}, false, false},
+	}
+	for _, tc := range cases {
+		gotSync, gotMQ := ShouldSyncNICRootToFQ(tc.defaultQdisc, tc.nic)
+		if gotSync != tc.wantSync || gotMQ != tc.wantMQ {
+			t.Errorf("%s: got (%v, %v), want (%v, %v)", tc.name, gotSync, gotMQ, tc.wantSync, tc.wantMQ)
+		}
+	}
+}

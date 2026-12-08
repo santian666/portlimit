@@ -304,6 +304,68 @@ func detectDefaultRouteIfaces() map[int]bool {
 	return res
 }
 
+// SyncDefaultFQOnNICs checks whether the host has net.core.default_qdisc == "fq" while
+// any discovered physical NIC is still stuck on a stock default qdisc (fq_codel / mq+fq_codel /
+// pfifo_fast). When so, it atomically replaces the root qdisc via Netlink (preserving multi-queue
+// `mq` as `mq+fq`, or `fq` on single-queue NICs) without touching clsact or custom qdiscs like cake.
+// Returns a slice of human-readable change descriptions and the first non-fatal error if any.
+func SyncDefaultFQOnNICs(nics []NICInfo) ([]string, error) {
+	defaultQdisc := readSysctl("/proc/sys/net/core/default_qdisc")
+	if defaultQdisc != "fq" {
+		return nil, nil
+	}
+
+	var changes []string
+	var firstErr error
+	for i := range nics {
+		shouldSync, useMQ := ShouldSyncNICRootToFQ(defaultQdisc, nics[i])
+		if !shouldSync {
+			continue
+		}
+		oldQdisc := nics[i].RootQdisc
+		var err error
+		if useMQ {
+			err = replaceRootQdisc(nics[i].Index, "mq")
+			if err != nil {
+				// Fallback to single-queue fq if mq replace is rejected.
+				err = replaceRootQdisc(nics[i].Index, "fq")
+			}
+		} else {
+			err = replaceRootQdisc(nics[i].Index, "fq")
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("sync %s root qdisc (%s -> fq): %w", nics[i].Name, oldQdisc, err)
+			}
+			continue
+		}
+
+		if link, lerr := netlink.LinkByIndex(nics[i].Index); lerr == nil {
+			newRoot, supportsFQ := InspectRootQdisc(link)
+			nics[i].RootQdisc = newRoot
+			nics[i].SupportsFQ = supportsFQ
+			if newRoot != oldQdisc {
+				changes = append(changes, fmt.Sprintf("%s: %s -> %s", nics[i].Name, oldQdisc, newRoot))
+			}
+		}
+	}
+	return changes, firstErr
+}
+
+func replaceRootQdisc(linkIndex int, qdiscType string) error {
+	// GenericQdisc sends zero TCA_OPTIONS so Linux initializes fq/mq with 100% kernel defaults
+	// (preserving fq pacing=1, horizon=10s, and creating fq children on every mq TX queue).
+	q := &netlink.GenericQdisc{
+		QdiscAttrs: netlink.QdiscAttrs{
+			LinkIndex: linkIndex,
+			Handle:    0, // let kernel assign a fresh root handle automatically
+			Parent:    netlink.HANDLE_ROOT,
+		},
+		QdiscType: qdiscType,
+	}
+	return netlink.QdiscReplace(q)
+}
+
 // CollectSystemInfo gathers kernel, BBR, qdisc, sing-box, SSH, and NIC info for diagnostics.
 func CollectSystemInfo(explicitNICs []string) SystemInfo {
 	var info SystemInfo

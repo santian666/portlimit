@@ -18,6 +18,11 @@ func DiscoverExternalNICs(explicitNames []string) ([]NICInfo, error) {
 	}, nil
 }
 
+// SyncDefaultFQOnNICs is a no-op stub on non-Linux hosts.
+func SyncDefaultFQOnNICs(nics []NICInfo) ([]string, error) {
+	return nil, nil
+}
+
 // CollectSystemInfo returns stub system info on non-Linux hosts.
 func CollectSystemInfo(explicitNICs []string) SystemInfo {
 	nics, _ := DiscoverExternalNICs(explicitNICs)

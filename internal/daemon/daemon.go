@@ -16,7 +16,7 @@ import (
 )
 
 // Version is injected at build time or defaults here.
-var Version = "1.0.2"
+var Version = "1.0.3"
 
 // rateLimitedLog suppresses repeated identical warning logs to guarantee zero log explosion.
 type rateLimitedLog struct {
@@ -152,6 +152,15 @@ func (d *Daemon) reconcileNICs() {
 	if len(nics) == 0 {
 		d.recordErr("no_nics", "未发现可用的外部以太网卡，等待网卡就绪")
 		return
+	}
+
+	// If the host configured net.core.default_qdisc=fq (e.g. via BBR deploy script without reboot),
+	// refresh physical NICs still stuck on stock fq_codel / mq+fq_codel to fq / mq+fq before attaching
+	// so EDT zero-loss pacing activates immediately without touching custom qdiscs like cake.
+	if changes, fqErr := discovery.SyncDefaultFQOnNICs(nics); fqErr != nil {
+		d.warnLog.Warnf("sync_fq", "同步 default_qdisc=fq 到物理网卡失败 (不影响 GCRA 限速): %v", fqErr)
+	} else if len(changes) > 0 {
+		log.Printf("[INFO] synced NIC root qdisc to match default_qdisc=fq: %v", changes)
 	}
 
 	sshProt := discovery.DetectSSHProtectedPorts()
