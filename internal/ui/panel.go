@@ -227,93 +227,133 @@ func (p *Panel) menuActivePorts(unit string) {
 	sortByTraffic := true // default: show live active traffic ports at top
 	const pageSize = 25
 
+	// Enter 1-second live auto-refresh immediately so the user sees rates updating in real time.
+	// Pressing Enter pauses refresh to allow paging/sorting/returning; typing a port number directly
+	// jumps straight into editing that port's limit.
 	for {
-		st, ok := p.fetchStatus()
+		in, ok, st := p.watchPortsLive(page, pageSize, sortByTraffic)
 		if !ok {
+			return
+		}
+		if st == nil {
 			fmt.Fprintln(p.out, p.c(ansiRed, "获取端口列表失败"))
 			p.pausePrompt()
 			return
 		}
-		unit = st.Config.DisplayUnit
-		ports := sortPorts(st.Ports, sortByTraffic)
-
-		p.clearScreen()
-		p.renderPortsTable(st, ports, page, pageSize, sortByTraffic, false)
-		if len(ports) == 0 {
-			p.pausePrompt()
-			return
-		}
-		fmt.Fprintln(p.out, "  操作: 输入端口号调速 | [w]1秒实时动态刷新 | [r]刷新 | [s]切换排序 | [n]下页 | [p]上页 | 回车返回")
-
-		in, ok := p.readLine("\n请输入: ")
-		if !ok || in == "" {
-			return
-		}
-		totalPages := (len(ports) + pageSize - 1) / pageSize
-		switch strings.ToLower(in) {
-		case "w":
-			p.watchPortsLive(page, pageSize, sortByTraffic)
-		case "r":
-			continue
-		case "s":
-			sortByTraffic = !sortByTraffic
-			page = 0
-		case "n":
-			if page+1 < totalPages {
-				page++
-			}
-		case "p":
-			if page > 0 {
-				page--
-			}
-		default:
-			portNum, err := strconv.Atoi(in)
-			if err != nil || portNum < 1 || portNum > 65535 {
-				fmt.Fprintln(p.out, p.c(ansiYellow, "无效输入"))
-				p.pausePrompt()
+		// If user typed a command directly during live mode, handle it immediately.
+		if in != "" {
+			if done, nextPage, nextSort := p.handlePortsAction(in, st, page, pageSize, sortByTraffic); done {
+				return
+			} else {
+				page, sortByTraffic = nextPage, nextSort
 				continue
 			}
-			p.promptRateForPort(uint16(portNum), st.Config)
 		}
+
+		// User pressed plain Enter: pause refresh and show interactive prompt bar.
+		for {
+			st, ok = p.fetchStatus()
+			if !ok {
+				fmt.Fprintln(p.out, p.c(ansiRed, "获取端口列表失败"))
+				p.pausePrompt()
+				return
+			}
+			ports := sortPorts(st.Ports, sortByTraffic)
+			p.clearScreen()
+			p.renderPortsTable(st, ports, page, pageSize, sortByTraffic, false)
+			if len(ports) == 0 {
+				p.pausePrompt()
+				return
+			}
+			fmt.Fprintln(p.out, "  操作: 输入端口号调速 | [w]继续1秒实时刷新 | [s]切换排序 | [n]下页 | [p]上页 | 回车返回主菜单")
+
+			cmd, ok := p.readLine("\n请输入: ")
+			if !ok || cmd == "" || strings.EqualFold(cmd, "q") || cmd == "0" {
+				return
+			}
+			if strings.EqualFold(cmd, "w") {
+				break // resume 1-second live auto-refresh
+			}
+			done, nextPage, nextSort := p.handlePortsAction(cmd, st, page, pageSize, sortByTraffic)
+			page, sortByTraffic = nextPage, nextSort
+			if done {
+				return
+			}
+		}
+	}
+}
+
+func (p *Panel) handlePortsAction(in string, st *ipc.StatusData, page, pageSize int, sortByTraffic bool) (done bool, nextPage int, nextSort bool) {
+	totalPages := (len(st.Ports) + pageSize - 1) / pageSize
+	if totalPages < 1 {
+		totalPages = 1
+	}
+	switch strings.ToLower(in) {
+	case "q", "0":
+		return true, page, sortByTraffic
+	case "r", "w":
+		return false, page, sortByTraffic
+	case "s":
+		return false, 0, !sortByTraffic
+	case "n":
+		if page+1 < totalPages {
+			page++
+		}
+		return false, page, sortByTraffic
+	case "p":
+		if page > 0 {
+			page--
+		}
+		return false, page, sortByTraffic
+	default:
+		portNum, err := strconv.Atoi(in)
+		if err != nil || portNum < 1 || portNum > 65535 {
+			fmt.Fprintln(p.out, p.c(ansiYellow, "无效输入"))
+			p.pausePrompt()
+			return false, page, sortByTraffic
+		}
+		p.promptRateForPort(uint16(portNum), st.Config)
+		return false, page, sortByTraffic
 	}
 }
 
 // WatchLive runs a standalone 1-second auto-refreshing real-time rate monitor until Enter is pressed.
 func (p *Panel) WatchLive() {
-	p.watchPortsLive(0, 25, true)
+	_, _, _ = p.watchPortsLive(0, 25, true)
 }
 
-func (p *Panel) watchPortsLive(page, pageSize int, sortByTraffic bool) {
+func (p *Panel) watchPortsLive(page, pageSize int, sortByTraffic bool) (string, bool, *ipc.StatusData) {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
+	var lastStatus *ipc.StatusData
 	draw := func() bool {
 		st, ok := p.fetchStatus()
 		if !ok {
 			return false
 		}
+		lastStatus = st
 		ports := sortPorts(st.Ports, sortByTraffic)
 		p.clearScreen()
 		p.renderPortsTable(st, ports, page, pageSize, sortByTraffic, true)
-		fmt.Fprint(p.out, "\n  "+p.c(ansiGreen, "● 实时监控中 (每 1 秒自动刷新)")+" — "+p.c(ansiDim, "按回车键停止刷新返回..."))
+		fmt.Fprint(p.out, "\n  "+p.c(ansiGreen, "● 1秒实时自动刷新中")+" — "+p.c(ansiDim, "按回车暂停操作(翻页/排序/返回)，或直接输入端口号+回车调速: "))
 		return true
 	}
 
 	if !draw() {
-		fmt.Fprintln(p.out, p.c(ansiRed, "获取实时数据失败"))
-		return
+		return "", true, nil
 	}
 
 	for {
 		select {
-		case _, ok := <-p.lineCh:
+		case line, ok := <-p.lineCh:
 			if !ok {
-				return
+				return "", false, lastStatus
 			}
-			return
+			return line, true, lastStatus
 		case <-ticker.C:
 			if !draw() {
-				return
+				return "", true, nil
 			}
 		}
 	}

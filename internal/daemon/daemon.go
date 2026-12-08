@@ -16,7 +16,7 @@ import (
 )
 
 // Version is injected at build time or defaults here.
-var Version = "1.0.4"
+var Version = "1.0.5"
 
 // rateLimitedLog suppresses repeated identical warning logs to guarantee zero log explosion.
 type rateLimitedLog struct {
@@ -56,8 +56,9 @@ type Daemon struct {
 	configPath string
 	socketPath string
 
-	mu            sync.Mutex
-	cfg           *config.Config
+	mu             sync.Mutex
+	sampleMu       sync.Mutex
+	cfg            *config.Config
 	eng           engine.Engine
 	srv           *ipc.Server
 	startedAt     time.Time
@@ -226,9 +227,15 @@ func (d *Daemon) reconcilePorts() {
 }
 
 func (d *Daemon) sampleCounters() {
+	d.sampleMu.Lock()
+	defer d.sampleMu.Unlock()
+
 	d.mu.Lock()
+	if !d.lastCounterAt.IsZero() && time.Since(d.lastCounterAt) < 500*time.Millisecond {
+		d.mu.Unlock()
+		return
+	}
 	interesting := d.collectInterestingPortsLocked()
-	d.lastCounterAt = time.Now()
 	d.mu.Unlock()
 
 	if len(interesting) == 0 {
@@ -240,6 +247,7 @@ func (d *Daemon) sampleCounters() {
 	}
 	now := time.Now()
 	d.mu.Lock()
+	d.lastCounterAt = now
 	d.updateSnapshotsLocked(now, counters)
 	d.mu.Unlock()
 }
