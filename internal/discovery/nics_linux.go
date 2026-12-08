@@ -304,13 +304,22 @@ func detectDefaultRouteIfaces() map[int]bool {
 	return res
 }
 
-// SyncDefaultFQOnNICs checks whether the host has net.core.default_qdisc == "fq" while
-// any discovered physical NIC is still stuck on a stock default qdisc (fq_codel / mq+fq_codel /
-// pfifo_fast). When so, it atomically replaces the root qdisc via Netlink (preserving multi-queue
-// `mq` as `mq+fq`, or `fq` on single-queue NICs) without touching clsact or custom qdiscs like cake.
+// SyncDefaultFQOnNICs ensures stock default_qdisc (fq_codel / pfifo_fast) is promoted to "fq"
+// (and passive tcp_ecn=2 promoted to active tcp_ecn=1 for early ECN CE signaling), then atomically
+// refreshes any physical NIC still stuck on stock default qdiscs (fq_codel / mq+fq_codel / pfifo_fast)
+// via Netlink (preserving multi-queue `mq` as `mq+fq`, or `fq` on single-queue NICs) without touching
+// clsact or custom qdiscs like cake/htb.
 // Returns a slice of human-readable change descriptions and the first non-fatal error if any.
 func SyncDefaultFQOnNICs(nics []NICInfo) ([]string, error) {
 	defaultQdisc := readSysctl("/proc/sys/net/core/default_qdisc")
+	if IsStockNonFQQdisc(defaultQdisc) {
+		if err := os.WriteFile("/proc/sys/net/core/default_qdisc", []byte("fq\n"), 0o644); err == nil {
+			defaultQdisc = readSysctl("/proc/sys/net/core/default_qdisc")
+		}
+	}
+	if readSysctl("/proc/sys/net/ipv4/tcp_ecn") == "2" {
+		_ = os.WriteFile("/proc/sys/net/ipv4/tcp_ecn", []byte("1\n"), 0o644)
+	}
 	if defaultQdisc != "fq" {
 		return nil, nil
 	}
@@ -353,12 +362,31 @@ func SyncDefaultFQOnNICs(nics []NICInfo) ([]string, error) {
 }
 
 func replaceRootQdisc(linkIndex int, qdiscType string) error {
+	var handle uint32 = 0
+	if qdiscType == "mq" {
+		// Pick a distinct major handle when root already holds a non-zero mq handle so the
+		// kernel grafts a fresh mq tree (re-initializing every TX queue child to default_qdisc=fq)
+		// instead of invoking mq's nil .change callback.
+		handle = netlink.MakeHandle(0x8001, 0)
+		if link, err := netlink.LinkByIndex(linkIndex); err == nil {
+			if qdiscs, qerr := netlink.QdiscList(link); qerr == nil {
+				for _, existing := range qdiscs {
+					if existing.Attrs().Parent == netlink.HANDLE_ROOT {
+						if (existing.Attrs().Handle & 0xffff0000) == handle {
+							handle = netlink.MakeHandle(0x8002, 0)
+						}
+						break
+					}
+				}
+			}
+		}
+	}
 	// GenericQdisc sends zero TCA_OPTIONS so Linux initializes fq/mq with 100% kernel defaults
 	// (preserving fq pacing=1, horizon=10s, and creating fq children on every mq TX queue).
 	q := &netlink.GenericQdisc{
 		QdiscAttrs: netlink.QdiscAttrs{
 			LinkIndex: linkIndex,
-			Handle:    0, // let kernel assign a fresh root handle automatically
+			Handle:    handle,
 			Parent:    netlink.HANDLE_ROOT,
 		},
 		QdiscType: qdiscType,

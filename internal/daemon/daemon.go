@@ -16,7 +16,7 @@ import (
 )
 
 // Version is injected at build time or defaults here.
-var Version = "1.0.3"
+var Version = "1.0.4"
 
 // rateLimitedLog suppresses repeated identical warning logs to guarantee zero log explosion.
 type rateLimitedLog struct {
@@ -64,10 +64,12 @@ type Daemon struct {
 	listening     map[uint16]*discovery.ListeningPort
 	sshProtected  map[uint16]bool
 	portsDirty    bool
-	activeLimited int
-	snapshots     map[uint16]*counterSnapshot
-	lastErr       string
-	warnLog       *rateLimitedLog
+	activeLimited  int
+	snapshots      map[uint16]*counterSnapshot
+	lastStatusAt   time.Time
+	lastCounterAt  time.Time
+	lastErr        string
+	warnLog        *rateLimitedLog
 }
 
 // New creates a new Daemon instance using the provided config/socket paths and engine.
@@ -101,7 +103,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 	// Initial NIC attachment, listening-port discovery, and BPF map population.
 	d.reconcileNICs()
-	d.reconcilePortsAndCounters()
+	d.reconcilePorts()
+	d.sampleCounters()
 
 	srv, err := ipc.NewServer(d.socketPath, d.handleIPC)
 	if err != nil {
@@ -119,8 +122,15 @@ func (d *Daemon) Run(ctx context.Context) error {
 		Version, info.Backend, info.ECNSupported, len(info.Attachments),
 		config.FormatRate(d.cfg.DefaultRateBps, d.cfg.DisplayUnit), d.cfg.PortMin, d.cfg.PortMax)
 
-	portTicker := time.NewTicker(3 * time.Second)
+	// Adaptive sampling:
+	// - Counter ticker runs at 1s while a user is actively viewing the panel/CLI (within last 15s),
+	//   and relaxes to 3s when idle so background CPU stays near 0%.
+	// - Listening-port discovery runs every 5s (separate from counter sampling).
+	// - NIC / qdisc self-heal runs every 30s.
+	counterTicker := time.NewTicker(1 * time.Second)
+	portTicker := time.NewTicker(5 * time.Second)
 	nicTicker := time.NewTicker(30 * time.Second)
+	defer counterTicker.Stop()
 	defer portTicker.Stop()
 	defer nicTicker.Stop()
 
@@ -131,8 +141,16 @@ func (d *Daemon) Run(ctx context.Context) error {
 			_ = srv.Close()
 			_ = d.eng.Close()
 			return nil
+		case <-counterTicker.C:
+			d.mu.Lock()
+			activeViewer := time.Since(d.lastStatusAt) < 15*time.Second
+			dueIdle := time.Since(d.lastCounterAt) >= 3*time.Second
+			d.mu.Unlock()
+			if activeViewer || dueIdle {
+				d.sampleCounters()
+			}
 		case <-portTicker.C:
-			d.reconcilePortsAndCounters()
+			d.reconcilePorts()
 		case <-nicTicker.C:
 			d.reconcileNICs()
 		}
@@ -181,7 +199,7 @@ func (d *Daemon) reconcileNICs() {
 	}
 }
 
-func (d *Daemon) reconcilePortsAndCounters() {
+func (d *Daemon) reconcilePorts() {
 	ports, err := discovery.ScanListeningPorts()
 	if err != nil {
 		d.recordErr("scan_ports", "扫描监听端口失败: %v", err)
@@ -200,23 +218,30 @@ func (d *Daemon) reconcilePortsAndCounters() {
 			d.portsDirty = false
 		}
 	}
-	interesting := d.collectInterestingPortsLocked()
 	d.mu.Unlock()
 
 	if syncErr != nil {
 		d.recordErr("sync_ports", "同步端口限速表失败: %v", syncErr)
 	}
+}
 
-	// Read kernel counters ONLY for active/interesting ports (zero 65536-port scan overhead).
-	if len(interesting) > 0 {
-		counters, err := d.eng.ReadCounters(interesting)
-		if err == nil {
-			now := time.Now()
-			d.mu.Lock()
-			d.updateSnapshotsLocked(now, counters)
-			d.mu.Unlock()
-		}
+func (d *Daemon) sampleCounters() {
+	d.mu.Lock()
+	interesting := d.collectInterestingPortsLocked()
+	d.lastCounterAt = time.Now()
+	d.mu.Unlock()
+
+	if len(interesting) == 0 {
+		return
 	}
+	counters, err := d.eng.ReadCounters(interesting)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	d.mu.Lock()
+	d.updateSnapshotsLocked(now, counters)
+	d.mu.Unlock()
 }
 
 // applyConfigLocked syncs global pause/direction flags and port_cfg map into the engine.
@@ -285,9 +310,9 @@ func (d *Daemon) collectInterestingPortsLocked() []uint16 {
 		out = append(out, p)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	// Support up to 4096 active listening/overridden ports (handles 3,000+ IP/port servers with full live telemetry).
-	if len(out) > 4096 {
-		out = out[:4096]
+	// Support up to 16384 active listening/overridden ports (covers 5,300+ port servers completely).
+	if len(out) > 16384 {
+		out = out[:16384]
 	}
 	return out
 }
@@ -360,6 +385,13 @@ func (d *Daemon) recordErr(key, format string, args ...any) {
 func (d *Daemon) handleIPC(req *ipc.Request) *ipc.Response {
 	switch req.Action {
 	case ipc.ActionStatus:
+		d.mu.Lock()
+		d.lastStatusAt = time.Now()
+		stale := time.Since(d.lastCounterAt) >= 850*time.Millisecond
+		d.mu.Unlock()
+		if stale {
+			d.sampleCounters()
+		}
 		return &ipc.Response{OK: true, Status: d.buildStatus()}
 
 	case ipc.ActionDiagnostics:

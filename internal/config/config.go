@@ -30,8 +30,8 @@ const (
 	// MaxRateBps caps rate at 100 GB/s (800 Gbps).
 	MaxRateBps uint64 = 100 * 1_000_000_000
 
-	DefaultHorizonMs uint32 = 250
-	MinBurstBytes    uint64 = 262144 // 256 KiB minimum burst tolerance
+	DefaultHorizonMs uint32 = 500
+	MinBurstBytes    uint64 = 393216 // 384 KiB minimum burst tolerance (1.5 MiB in 4x EDT mode)
 	MaxHorizonNs     uint64 = 1_000_000_000
 
 	UnitMBps = "MB/s"
@@ -372,7 +372,8 @@ func FormatShortRate(bps uint64, unit string) string {
 	return FormatLiveRate(bps, unit)
 }
 
-// FormatLiveRate renders a live measured throughput rate (0 -> "0 MB/s" / "0 Mbps", never "不限速").
+// FormatLiveRate renders a live measured throughput rate (0 -> "0 Mbps" / "0 MB/s", never "不限速").
+// Automatically steps down to Kbps / KB/s for low non-zero traffic so active flows never look like "0.0".
 func FormatLiveRate(bps uint64, unit string) string {
 	if bps == 0 {
 		if strings.EqualFold(unit, UnitMbps) {
@@ -381,7 +382,18 @@ func FormatLiveRate(bps uint64, unit string) string {
 		return "0 MB/s"
 	}
 	if strings.EqualFold(unit, UnitMbps) {
-		return fmt.Sprintf("%.1f Mbps", float64(bps)*8.0/1_000_000.0)
+		mbps := float64(bps) * 8.0 / 1_000_000.0
+		if mbps < 0.1 {
+			kbps := float64(bps) * 8.0 / 1_000.0
+			if kbps < 1.0 {
+				return "<1 Kbps"
+			}
+			return fmt.Sprintf("%.0f Kbps", kbps)
+		}
+		return fmt.Sprintf("%.1f Mbps", mbps)
+	}
+	if bps < 1_000 {
+		return fmt.Sprintf("%d B/s", bps)
 	}
 	if bps < 1_000_000 {
 		return fmt.Sprintf("%.0f KB/s", float64(bps)/1000.0)

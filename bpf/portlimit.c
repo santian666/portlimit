@@ -156,7 +156,8 @@ static __always_inline int rate_limit_core(
     }
 
     uint64_t queued_ns = t_next - t_base;
-    if (queued_ns > cfg->horizon_ns) {
+    uint64_t drop_horizon_ns = (is_egress && enable_edt) ? (cfg->horizon_ns << 2) : cfg->horizon_ns;
+    if (queued_ns > drop_horizon_ns) {
         __sync_fetch_and_add(&st->dropped_pkts, 1);
         if (is_egress && ip_proto == IPPROTO_UDP)
             return TC_ACT_STOLEN; // Never propagate ENOBUFS/EPERM to sing-box UDP sockets

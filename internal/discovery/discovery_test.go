@@ -89,4 +89,11 @@ func TestShouldSyncNICRootToFQ(t *testing.T) {
 			t.Errorf("%s: got (%v, %v), want (%v, %v)", tc.name, gotSync, gotMQ, tc.wantSync, tc.wantMQ)
 		}
 	}
+
+	if !IsStockNonFQQdisc("fq_codel") || !IsStockNonFQQdisc("pfifo_fast") {
+		t.Error("expected fq_codel and pfifo_fast to be recognized as stock non-fq qdiscs")
+	}
+	if IsStockNonFQQdisc("fq") || IsStockNonFQQdisc("cake") || IsStockNonFQQdisc("fq_pie") {
+		t.Error("expected fq, cake, fq_pie NOT to be overwritten")
+	}
 }

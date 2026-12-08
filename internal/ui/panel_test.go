@@ -54,3 +54,28 @@ func TestFormatHelpers(t *testing.T) {
 		t.Errorf("formatProto(true,true) = %q", got)
 	}
 }
+
+func TestPortsTableDisplayWidthAlignment(t *testing.T) {
+	hdr, sep := FormatPortsTableHeader()
+	hdrW := DisplayWidth(hdr)
+	if DisplayWidth(sep) != hdrW {
+		t.Fatalf("sep width %d != header width %d", DisplayWidth(sep), hdrW)
+	}
+
+	rows := []struct {
+		pv  ipc.PortLiveView
+		tag string
+	}{
+		{ipc.PortLiveView{Port: 10001, TCP: true, EffectiveRate: 2_500_000, TxRateBps: 0, RxRateBps: 0}, "默认监听"},
+		{ipc.PortLiveView{Port: 11314, TCP: true, UDP: true, EffectiveRate: 2_500_000, TxRateBps: 62_500, RxRateBps: 2_587_500, EgressDrops: 146660}, ansiCyan + "自定义*" + ansiReset},
+		{ipc.PortLiveView{Port: 22222, TCP: true, EffectiveRate: 0, TxRateBps: 2_000, RxRateBps: 500}, ansiYellow + "SSH保护" + ansiReset},
+		{ipc.PortLiveView{Port: 45000, UDP: true, EffectiveRate: 3_750_000, TxRateBps: 1_250_000, RxRateBps: 500_000}, ansiDim + "自定义(未听)" + ansiReset},
+	}
+
+	for _, r := range rows {
+		line := FormatPortsTableRow(r.pv, r.tag, "Mbps")
+		if got := DisplayWidth(line); got != hdrW {
+			t.Errorf("row width %d != header width %d\nhdr: %s\nrow: %s", got, hdrW, hdr, line)
+		}
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"portlimit/internal/config"
 	"portlimit/internal/ipc"
@@ -25,17 +26,33 @@ const (
 )
 
 type Panel struct {
-	client   *ipc.Client
-	in       *bufio.Reader
-	out      io.Writer
-	noColor  bool
+	client  *ipc.Client
+	lineCh  chan string
+	out     io.Writer
+	noColor bool
 }
 
 // NewPanel constructs an interactive management panel talking to the daemon over IPC.
 func NewPanel(client *ipc.Client) *Panel {
+	ch := make(chan string, 1)
+	go func() {
+		r := bufio.NewReader(os.Stdin)
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil && len(line) == 0 {
+				close(ch)
+				return
+			}
+			ch <- strings.TrimSpace(line)
+			if err != nil {
+				close(ch)
+				return
+			}
+		}
+	}()
 	return &Panel{
 		client:  client,
-		in:      bufio.NewReader(os.Stdin),
+		lineCh:  ch,
 		out:     os.Stdout,
 		noColor: os.Getenv("NO_COLOR") != "",
 	}
@@ -56,11 +73,8 @@ func (p *Panel) clearScreen() {
 
 func (p *Panel) readLine(prompt string) (string, bool) {
 	fmt.Fprint(p.out, prompt)
-	line, err := p.in.ReadString('\n')
-	if err != nil && len(line) == 0 {
-		return "", false
-	}
-	return strings.TrimSpace(line), true
+	line, ok := <-p.lineCh
+	return line, ok
 }
 
 func (p *Panel) pausePrompt() {
@@ -210,91 +224,35 @@ func (p *Panel) renderDashboard(st *ipc.StatusData) {
 
 func (p *Panel) menuActivePorts(unit string) {
 	page := 0
-	sortByTraffic := false
+	sortByTraffic := true // default: show live active traffic ports at top
 	const pageSize = 25
 
 	for {
-		resp, err := p.client.Call(&ipc.Request{Action: ipc.ActionStatus})
-		if err != nil || !resp.OK || resp.Status == nil {
+		st, ok := p.fetchStatus()
+		if !ok {
 			fmt.Fprintln(p.out, p.c(ansiRed, "获取端口列表失败"))
 			p.pausePrompt()
 			return
 		}
-		st := resp.Status
 		unit = st.Config.DisplayUnit
-		ports := append([]ipc.PortLiveView(nil), st.Ports...)
-		if sortByTraffic {
-			sort.Slice(ports, func(i, j int) bool {
-				ti := ports[i].TxRateBps + ports[i].RxRateBps
-				tj := ports[j].TxRateBps + ports[j].RxRateBps
-				if ti != tj {
-					return ti > tj
-				}
-				return ports[i].Port < ports[j].Port
-			})
-		}
+		ports := sortPorts(st.Ports, sortByTraffic)
 
 		p.clearScreen()
-		fmt.Fprintln(p.out, p.c(ansiCyan+ansiBold, "==================== 活跃端口与实时速率 ===================="))
-		if st.Config.Mode == config.ModeRange {
-			fmt.Fprintf(p.out, "  [全范围模式] %d-%d 共 %d 个端口已全部在内核开启默认限速 (下表仅列出活跃监听/自定义端口)\n",
-				st.Config.PortMin, st.Config.PortMax, st.ActiveLimitedCnt)
-		}
+		p.renderPortsTable(st, ports, page, pageSize, sortByTraffic, false)
 		if len(ports) == 0 {
-			fmt.Fprintf(p.out, "\n  当前未在 %d-%d 范围内检测到外部监听端口，也没有自定义规则。\n", st.Config.PortMin, st.Config.PortMax)
 			p.pausePrompt()
 			return
 		}
-
-		totalPages := (len(ports) + pageSize - 1) / pageSize
-		if page >= totalPages {
-			page = totalPages - 1
-		}
-		start := page * pageSize
-		end := start + pageSize
-		if end > len(ports) {
-			end = len(ports)
-		}
-
-		fmt.Fprintf(p.out, "  %-7s %-8s %-10s %-14s %-12s %-12s %-8s %-8s\n",
-			"端口", "协议", "来源", "当前限速", "出站(下载)", "入站(上传)", "ECN标记", "溢出丢包")
-		fmt.Fprintln(p.out, p.c(ansiDim, "  -----------------------------------------------------------------------------------"))
-		for _, pv := range ports[start:end] {
-			proto := formatProto(pv.TCP, pv.UDP)
-			tag := "默认监听"
-			if pv.SSHProtected {
-				tag = p.c(ansiYellow, "SSH保护")
-			} else if pv.Whitelisted {
-				tag = p.c(ansiYellow, "白名单")
-			} else if pv.CustomOverride {
-				if pv.Listening {
-					tag = p.c(ansiCyan, "自定义*")
-				} else {
-					tag = p.c(ansiDim, "自定义(未听)")
-				}
-			}
-			limStr := config.FormatShortRate(pv.EffectiveRate, unit)
-			txStr := formatLiveSpeed(pv.TxRateBps, unit)
-			rxStr := formatLiveSpeed(pv.RxRateBps, unit)
-			ecnTotal := pv.EgressECN + pv.IngressECN
-			dropTotal := pv.EgressDrops + pv.IngressDrops
-
-			fmt.Fprintf(p.out, "  %-7d %-8s %-10s %-14s %-12s %-12s %-8d %-8d\n",
-				pv.Port, proto, tag, limStr, txStr, rxStr, ecnTotal, dropTotal)
-		}
-		sortLabel := "按端口号"
-		if sortByTraffic {
-			sortLabel = "按实时流量"
-		}
-		fmt.Fprintf(p.out, "\n  第 %d/%d 页 (共 %d 个活跃/自定义端口 | 排序: %s)\n",
-			page+1, totalPages, len(ports), sortLabel)
-		fmt.Fprintln(p.out, "  操作: 输入端口号直接调速 | [r]刷新 | [s]切换流量排序 | [n]下一页 | [p]上一页 | 回车返回")
+		fmt.Fprintln(p.out, "  操作: 输入端口号调速 | [w]1秒实时动态刷新 | [r]刷新 | [s]切换排序 | [n]下页 | [p]上页 | 回车返回")
 
 		in, ok := p.readLine("\n请输入: ")
 		if !ok || in == "" {
 			return
 		}
+		totalPages := (len(ports) + pageSize - 1) / pageSize
 		switch strings.ToLower(in) {
+		case "w":
+			p.watchPortsLive(page, pageSize, sortByTraffic)
 		case "r":
 			continue
 		case "s":
@@ -318,6 +276,166 @@ func (p *Panel) menuActivePorts(unit string) {
 			p.promptRateForPort(uint16(portNum), st.Config)
 		}
 	}
+}
+
+// WatchLive runs a standalone 1-second auto-refreshing real-time rate monitor until Enter is pressed.
+func (p *Panel) WatchLive() {
+	p.watchPortsLive(0, 25, true)
+}
+
+func (p *Panel) watchPortsLive(page, pageSize int, sortByTraffic bool) {
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+
+	draw := func() bool {
+		st, ok := p.fetchStatus()
+		if !ok {
+			return false
+		}
+		ports := sortPorts(st.Ports, sortByTraffic)
+		p.clearScreen()
+		p.renderPortsTable(st, ports, page, pageSize, sortByTraffic, true)
+		fmt.Fprint(p.out, "\n  "+p.c(ansiGreen, "● 实时监控中 (每 1 秒自动刷新)")+" — "+p.c(ansiDim, "按回车键停止刷新返回..."))
+		return true
+	}
+
+	if !draw() {
+		fmt.Fprintln(p.out, p.c(ansiRed, "获取实时数据失败"))
+		return
+	}
+
+	for {
+		select {
+		case _, ok := <-p.lineCh:
+			if !ok {
+				return
+			}
+			return
+		case <-ticker.C:
+			if !draw() {
+				return
+			}
+		}
+	}
+}
+
+func (p *Panel) fetchStatus() (*ipc.StatusData, bool) {
+	resp, err := p.client.Call(&ipc.Request{Action: ipc.ActionStatus})
+	if err != nil || !resp.OK || resp.Status == nil {
+		return nil, false
+	}
+	return resp.Status, true
+}
+
+func sortPorts(src []ipc.PortLiveView, byTraffic bool) []ipc.PortLiveView {
+	ports := append([]ipc.PortLiveView(nil), src...)
+	if byTraffic {
+		sort.Slice(ports, func(i, j int) bool {
+			ti := ports[i].TxRateBps + ports[i].RxRateBps
+			tj := ports[j].TxRateBps + ports[j].RxRateBps
+			if ti != tj {
+				return ti > tj
+			}
+			return ports[i].Port < ports[j].Port
+		})
+	} else {
+		sort.Slice(ports, func(i, j int) bool { return ports[i].Port < ports[j].Port })
+	}
+	return ports
+}
+
+// FormatPortsTableHeader returns the display-width-aligned header and separator lines.
+func FormatPortsTableHeader() (string, string) {
+	hdr := "  " +
+		PadRight("端口", 7) + "  " +
+		PadRight("协议", 7) + "  " +
+		PadRight("来源", 12) + "  " +
+		PadLeft("当前限速", 12) + "  " +
+		PadLeft("出站(下载)", 12) + "  " +
+		PadLeft("入站(上传)", 12) + "  " +
+		PadLeft("ECN标记", 8) + "  " +
+		PadLeft("溢出丢包", 10)
+	sep := "  " + strings.Repeat("-", DisplayWidth(hdr)-2)
+	return hdr, sep
+}
+
+// FormatPortsTableRow renders one display-width-aligned port row (safe for CJK + ANSI colors).
+func FormatPortsTableRow(pv ipc.PortLiveView, tag string, unit string) string {
+	proto := formatProto(pv.TCP, pv.UDP)
+	limStr := config.FormatShortRate(pv.EffectiveRate, unit)
+	txStr := formatLiveSpeed(pv.TxRateBps, unit)
+	rxStr := formatLiveSpeed(pv.RxRateBps, unit)
+	ecnTotal := strconv.FormatUint(pv.EgressECN+pv.IngressECN, 10)
+	dropTotal := strconv.FormatUint(pv.EgressDrops+pv.IngressDrops, 10)
+
+	return "  " +
+		PadRight(strconv.Itoa(int(pv.Port)), 7) + "  " +
+		PadRight(proto, 7) + "  " +
+		PadRight(tag, 12) + "  " +
+		PadLeft(limStr, 12) + "  " +
+		PadLeft(txStr, 12) + "  " +
+		PadLeft(rxStr, 12) + "  " +
+		PadLeft(ecnTotal, 8) + "  " +
+		PadLeft(dropTotal, 10)
+}
+
+func (p *Panel) renderPortsTable(st *ipc.StatusData, ports []ipc.PortLiveView, page, pageSize int, sortByTraffic, liveMode bool) {
+	unit := st.Config.DisplayUnit
+	title := "======================= 活跃端口与实时速率 ======================="
+	if liveMode {
+		title = "================= 活跃端口实时监控 (1秒自动刷新) ================="
+	}
+	fmt.Fprintln(p.out, p.c(ansiCyan+ansiBold, title))
+	fmt.Fprintf(p.out, "  时间: %s | 总出站(下载): %s | 总入站(上传): %s\n",
+		time.Now().Format("15:04:05"),
+		p.c(ansiCyan, config.FormatLiveRate(st.TotalTxRateBps, unit)),
+		p.c(ansiCyan, config.FormatLiveRate(st.TotalRxRateBps, unit)))
+	if st.Config.Mode == config.ModeRange {
+		fmt.Fprintf(p.out, "  模式: 全范围 %d-%d (共 %d 端口内核限速生效 | 活跃监听 %d)\n",
+			st.Config.PortMin, st.Config.PortMax, st.ActiveLimitedCnt, st.ListeningInRange)
+	}
+	if len(ports) == 0 {
+		fmt.Fprintf(p.out, "\n  当前未在 %d-%d 范围内检测到外部监听端口，也没有自定义规则。\n", st.Config.PortMin, st.Config.PortMax)
+		return
+	}
+
+	totalPages := (len(ports) + pageSize - 1) / pageSize
+	if page >= totalPages {
+		page = totalPages - 1
+	}
+	start := page * pageSize
+	end := start + pageSize
+	if end > len(ports) {
+		end = len(ports)
+	}
+
+	hdr, sep := FormatPortsTableHeader()
+	fmt.Fprintln(p.out, "")
+	fmt.Fprintln(p.out, p.c(ansiBold, hdr))
+	fmt.Fprintln(p.out, p.c(ansiDim, sep))
+
+	for _, pv := range ports[start:end] {
+		tag := "默认监听"
+		if pv.SSHProtected {
+			tag = p.c(ansiYellow, "SSH保护")
+		} else if pv.Whitelisted {
+			tag = p.c(ansiYellow, "白名单")
+		} else if pv.CustomOverride {
+			if pv.Listening {
+				tag = p.c(ansiCyan, "自定义*")
+			} else {
+				tag = p.c(ansiDim, "自定义(未听)")
+			}
+		}
+		fmt.Fprintln(p.out, FormatPortsTableRow(pv, tag, unit))
+	}
+
+	sortLabel := "按端口号"
+	if sortByTraffic {
+		sortLabel = "按实时流量(高→低)"
+	}
+	fmt.Fprintf(p.out, "\n  第 %d/%d 页 (共 %d 个活跃/自定义端口 | 排序: %s)\n",
+		page+1, totalPages, len(ports), sortLabel)
 }
 
 func (p *Panel) promptRateForPort(port uint16, cfg *config.Config) {

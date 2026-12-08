@@ -155,6 +155,18 @@ func ParseSSHDConfigPorts(r io.Reader) []uint16 {
 	return ports
 }
 
+// IsStockNonFQQdisc reports whether a sysctl default_qdisc value is an untouched stock Linux
+// default ("fq_codel" or "pfifo_fast") that can be safely promoted to "fq" for zero-drop EDT pacing.
+// Custom QoS qdiscs (e.g. "cake", "fq_pie") return false and are never overwritten.
+func IsStockNonFQQdisc(qdisc string) bool {
+	switch strings.TrimSpace(qdisc) {
+	case "fq_codel", "pfifo_fast":
+		return true
+	default:
+		return false
+	}
+}
+
 // ShouldSyncNICRootToFQ decides whether portlimit should refresh a NIC's root qdisc to match
 // the host's net.core.default_qdisc=fq setting.
 //

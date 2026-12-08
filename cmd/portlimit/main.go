@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -67,6 +68,9 @@ func main() {
 		cliStatus()
 	case "ports":
 		cliPorts()
+	case "watch":
+		panel := ui.NewPanel(ipc.NewClient(config.DefaultSocketPath))
+		panel.WatchLive()
 	case "diag", "diagnostics":
 		cliDiag()
 	case "pause":
@@ -140,8 +144,17 @@ func cliStatus() {
 	state := "运行中 (限速生效)"
 	if !st.Config.Enabled {
 		state = "已暂停 (全端口放行)"
+	} else if st.ActiveLimitedCnt == 0 {
+		state = "运行中 (待命·全速直通)"
 	}
-	fmt.Printf("PortLimit v%s | 状态: %s | 引擎: %s\n", st.Version, state, st.Engine.Backend)
+	backendLabel := st.Engine.Backend
+	for _, att := range st.Engine.Attachments {
+		if strings.Contains(att.EgressMode, "EDT") {
+			backendLabel = st.Engine.Backend + " [EDT fq无损平滑]"
+			break
+		}
+	}
+	fmt.Printf("PortLimit v%s | 状态: %s | 引擎: %s\n", st.Version, state, backendLabel)
 	fmt.Printf("默认范围: %d-%d | 默认限速: %s | 模式: %s | 方向: %s\n",
 		st.Config.PortMin, st.Config.PortMax,
 		config.FormatRate(st.Config.DefaultRateBps, st.Config.DisplayUnit),
@@ -161,23 +174,32 @@ func cliPorts() {
 	}
 	st := resp.Status
 	unit := st.Config.DisplayUnit
-	fmt.Printf("%-7s %-8s %-14s %-12s %-12s %-8s %-8s\n", "PORT", "PROTO", "LIMIT", "TX(DOWN)", "RX(UP)", "ECN", "DROPS")
-	for _, pv := range st.Ports {
-		proto := "-"
-		switch {
-		case pv.TCP && pv.UDP:
-			proto = "TCP/UDP"
-		case pv.TCP:
-			proto = "TCP"
-		case pv.UDP:
-			proto = "UDP"
+	ports := append([]ipc.PortLiveView(nil), st.Ports...)
+	sort.Slice(ports, func(i, j int) bool {
+		ti := ports[i].TxRateBps + ports[i].RxRateBps
+		tj := ports[j].TxRateBps + ports[j].RxRateBps
+		if ti != tj {
+			return ti > tj
 		}
-		fmt.Printf("%-7d %-8s %-14s %-12s %-12s %-8d %-8d\n",
-			pv.Port, proto,
-			config.FormatShortRate(pv.EffectiveRate, unit),
-			config.FormatLiveRate(pv.TxRateBps, unit),
-			config.FormatLiveRate(pv.RxRateBps, unit),
-			pv.EgressECN+pv.IngressECN, pv.EgressDrops+pv.IngressDrops)
+		return ports[i].Port < ports[j].Port
+	})
+	hdr, sep := ui.FormatPortsTableHeader()
+	fmt.Println(hdr)
+	fmt.Println(sep)
+	for _, pv := range ports {
+		tag := "默认监听"
+		if pv.SSHProtected {
+			tag = "SSH保护"
+		} else if pv.Whitelisted {
+			tag = "白名单"
+		} else if pv.CustomOverride {
+			if pv.Listening {
+				tag = "自定义*"
+			} else {
+				tag = "自定义(未听)"
+			}
+		}
+		fmt.Println(ui.FormatPortsTableRow(pv, tag, unit))
 	}
 }
 
@@ -275,6 +297,7 @@ func printUsage() {
   pt uninstall [-y]           彻底卸载软件、服务与内核规则
   pt status                   查看当前运行状态
   pt ports                    查看活跃端口与实时速率
+  pt watch                    1秒自动刷新实时速率监控
   pt set <端口> <速率>         设置单个端口限速 (例: pt set 20001 50, 0=不限速)
   pt range <a-b> <速率>        批量设置端口段限速 (例: pt range 10000-20000 20Mbps)
   pt default <速率>            修改默认单端口限速 (例: pt default 30Mbps)

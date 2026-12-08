@@ -328,8 +328,25 @@ func BuildTCProgram(opts TCProgOpts) asm.Instructions {
 		asm.Mov.Reg(asm.R4, asm.R3),
 		asm.Sub.Reg(asm.R4, asm.R2), // R4 = queued_ns = t_next - t_base
 		asm.LoadMem(asm.R5, asm.R10, stackHorizonOff, asm.DWord),
-		asm.JGT.Reg(asm.R4, asm.R5, "over_horizon"),
+	)
 
+	if opts.IsEgress && opts.EnableEDT {
+		// In sch_fq EDT mode, packets sit in sch_fq's RB-tree timing wheel (10s kernel horizon)
+		// while Linux TCP TSQ + TCP_NOTSENT_LOWAT automatically backpressure local sockets.
+		// Use 4x horizon (2s-4s, >= 1.5 MiB) before hard drop so even ultra-low limits (1-10 Mbps)
+		// absorb full BBR STARTUP bursts with zero TCP packet drops; keep ECN CE at horizon/2.
+		emit(
+			asm.Mov.Reg(asm.R1, asm.R5),
+			asm.LSh.Imm(asm.R1, 2),
+			asm.JGT.Reg(asm.R4, asm.R1, "over_horizon"),
+		)
+	} else {
+		emit(
+			asm.JGT.Reg(asm.R4, asm.R5, "over_horizon"),
+		)
+	}
+
+	emit(
 		// Accepted within horizon: commit t_next & count passed bytes.
 		asm.StoreMem(asm.R7, portStateOffTLast, asm.R3, asm.DWord),
 		asm.LoadMem(asm.R1, asm.R10, stackPktLenOff, asm.DWord),

@@ -24,7 +24,7 @@ const (
 
 const systemdUnitContent = `[Unit]
 Description=PortLimit - Low-Overhead eBPF Per-Port Rate Limiter (10000-60000)
-After=network-online.target
+After=network-online.target systemd-sysctl.service
 Wants=network-online.target
 StartLimitIntervalSec=60s
 StartLimitBurst=5

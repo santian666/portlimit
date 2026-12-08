@@ -41,8 +41,8 @@ func (c *Client) Call(req *Request) (*Response, error) {
 	}
 
 	sc := bufio.NewScanner(conn)
-	// Support large status responses if server has hundreds of active ports.
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	// Support large status responses if server has 5,000–16,000+ active listening ports.
+	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 	if !sc.Scan() {
 		if err := sc.Err(); err != nil {
 			return nil, fmt.Errorf("读取响应失败: %w", err)
