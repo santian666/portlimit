@@ -325,7 +325,7 @@ func (e *EBPFEngine) SyncPorts(desired map[uint16]PortConfig) error {
 
 	for port := 0; port < 65536; port++ {
 		var want bpfPortCfg
-		if cfg, ok := desired[uint16(port)]; ok && cfg.RateBps > 0 {
+		if cfg, ok := desired[uint16(port)]; ok && (cfg.RateBps > 0 || cfg.HorizonNs > 0) {
 			want = bpfPortCfg{
 				RateBps:   cfg.RateBps,
 				HorizonNs: cfg.HorizonNs,

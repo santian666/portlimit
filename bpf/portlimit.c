@@ -131,12 +131,19 @@ static __always_inline int rate_limit_core(
 
     uint32_t key = port;
     struct port_cfg *cfg = bpf_map_lookup_elem(cfg_map, &key);
-    if (!cfg || cfg->rate_bps < 1024 || cfg->horizon_ns == 0)
+    if (!cfg || cfg->horizon_ns == 0)
         return TC_ACT_OK;
 
     struct port_state *st = bpf_map_lookup_elem(state_map, &key);
     if (!st)
         return TC_ACT_OK;
+
+    if (cfg->rate_bps < 1024) {
+        uint64_t mlen = skb->len;
+        if (mlen > 0)
+            __sync_fetch_and_add(&st->passed_bytes, mlen);
+        return TC_ACT_OK;
+    }
 
     uint64_t now = bpf_ktime_get_ns();
     uint64_t len = skb->len;

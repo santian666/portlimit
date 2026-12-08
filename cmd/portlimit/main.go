@@ -44,8 +44,8 @@ func main() {
 		}
 		fmt.Println("✓ portlimit 安装并启动成功！")
 		fmt.Println("  - 开机自启动: 已启用 (systemd portlimit.service)")
-		fmt.Println("  - 默认控速  : 10000-60000 端口，默认每端口 30.0 Mbps (3.75 MB/s)")
-		fmt.Println("  - 管理面板  : 直接输入 pt (或 portlimit) 即可打开")
+		fmt.Println("  - 默认策略  : 当前不限速 (全端口放行，已开启实时速率监控)")
+		fmt.Println("  - 管理面板  : 直接输入 pt (或 portlimit) 进入面板设置限速后立即生效")
 	case "uninstall":
 		force := len(args) > 0 && (args[0] == "-y" || args[0] == "--yes")
 		if !force {
@@ -144,6 +144,8 @@ func cliStatus() {
 	state := "运行中 (限速生效)"
 	if !st.Config.Enabled {
 		state = "已暂停 (全端口放行)"
+	} else if st.ActiveLimitedCnt == 0 {
+		state = "运行中 (未设限速，全端口放行)"
 	} else if st.ActiveLimitedCnt == 0 {
 		state = "运行中 (待命·全速直通)"
 	}
@@ -293,7 +295,7 @@ func printUsage() {
 
 用法 (pt 与 portlimit 完全等价):
   pt                          打开交互式管理面板
-  pt install                  安装并启用开机自启动 (默认 10000-60000 每端口 30 Mbps / 3.75 MB/s)
+  pt install                  安装并启用开机自启动 (默认不限速，进入面板设置后生效)
   pt uninstall [-y]           彻底卸载软件、服务与内核规则
   pt status                   查看当前运行状态
   pt ports                    查看活跃端口与实时速率

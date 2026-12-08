@@ -79,16 +79,20 @@ func TestEffectiveRate(t *testing.T) {
 	if got := cfg.EffectiveRate(20002, true, autoProt); got != 0 {
 		t.Errorf("explicit unlimited override 20002 must be 0, got %d", got)
 	}
-	// Default mode is ModeRange: all ports in 10000-60000 are limited even when not yet listening.
-	if got := cfg.EffectiveRate(15000, false, autoProt); got != DefaultRateBytesPerSec {
-		t.Errorf("non-listening port 15000 in default range mode must get 30MB/s, got %d", got)
+	// Default factory setting is unlimited (0) until user configures a rate.
+	if got := cfg.EffectiveRate(15000, false, autoProt); got != 0 {
+		t.Errorf("factory default port 15000 must be 0 (unlimited), got %d", got)
+	}
+	cfg.DefaultRateBps = 3_750_000 // 30 Mbps configured by user
+	if got := cfg.EffectiveRate(15000, false, autoProt); got != 3_750_000 {
+		t.Errorf("non-listening port 15000 in range mode must get 30Mbps, got %d", got)
 	}
 	if got := cfg.EffectiveRate(80, true, autoProt); got != 0 {
 		t.Errorf("port 80 outside 10000-60000 must be 0, got %d", got)
 	}
 	cfg.Mode = ModeAuto
-	if got := cfg.EffectiveRate(15000, true, autoProt); got != DefaultRateBytesPerSec {
-		t.Errorf("listening port 15000 in auto mode must get default 30MB/s, got %d", got)
+	if got := cfg.EffectiveRate(15000, true, autoProt); got != 3_750_000 {
+		t.Errorf("listening port 15000 in auto mode must get 30Mbps, got %d", got)
 	}
 	if got := cfg.EffectiveRate(15000, false, autoProt); got != 0 {
 		t.Errorf("non-listening port 15000 in auto mode must be 0, got %d", got)
@@ -97,8 +101,8 @@ func TestEffectiveRate(t *testing.T) {
 
 func TestDefaultFactorySettings(t *testing.T) {
 	cfg := Default()
-	if cfg.DefaultRateBps != 3_750_000 {
-		t.Fatalf("DefaultRateBps = %d, want 3750000 (30 Mbps / 3.75 MB/s)", cfg.DefaultRateBps)
+	if cfg.DefaultRateBps != 0 {
+		t.Fatalf("DefaultRateBps = %d, want 0 (unlimited until configured)", cfg.DefaultRateBps)
 	}
 	if cfg.DisplayUnit != UnitMbps {
 		t.Fatalf("DisplayUnit = %q, want %q", cfg.DisplayUnit, UnitMbps)

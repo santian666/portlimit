@@ -90,7 +90,7 @@ func (p *Panel) Run() error {
 			fmt.Fprintln(p.out, p.c(ansiCyan+ansiBold, "================ PortLimit 端口限速管理面板 ================"))
 			fmt.Fprintln(p.out, p.c(ansiRed, "后台服务未运行或无法连接:"))
 			fmt.Fprintf(p.out, "  %v\n\n", err)
-			fmt.Fprintln(p.out, "  [1] 立即安装并启动后台服务 (默认 10000-60000 每端口 30 Mbps / 3.75 MB/s)")
+			fmt.Fprintln(p.out, "  [1] 立即安装并启动后台服务 (默认不限速，进入面板设置后生效)")
 			fmt.Fprintln(p.out, "  [9] 卸载软件 (清理残留服务与规则)")
 			fmt.Fprintln(p.out, "  [0] 退出面板")
 			choice, ok := p.readLine("\n请选择 [0-9]: ")
@@ -103,7 +103,7 @@ func (p *Panel) Run() error {
 				if err := service.Install(); err != nil {
 					fmt.Fprintln(p.out, p.c(ansiRed, "安装失败: "+err.Error()))
 				} else {
-					fmt.Fprintln(p.out, p.c(ansiGreen, "安装成功！已开启开机自启动，默认每端口限速 30.0 Mbps (3.75 MB/s)。"))
+					fmt.Fprintln(p.out, p.c(ansiGreen, "安装成功！已开启开机自启动，当前默认不限速，请在面板中设置限速后生效。"))
 				}
 				p.pausePrompt()
 			case "9":
@@ -183,6 +183,8 @@ func (p *Panel) renderDashboard(st *ipc.StatusData) {
 	statusStr := p.c(ansiGreen+ansiBold, "● 运行中 (限速生效)")
 	if !cfg.Enabled {
 		statusStr = p.c(ansiYellow+ansiBold, "● 已暂停 (全端口无限制放行)")
+	} else if st.ActiveLimitedCnt == 0 {
+		statusStr = p.c(ansiYellow+ansiBold, "● 运行中 (未设限速，全端口放行 — 请按 [2]/[3]/[4] 设置)")
 	}
 	fmt.Fprintf(p.out, "  状态: %s   | 运行时长: %s | 守护内存: %.1f MB\n",
 		statusStr, formatUptime(st.UptimeSeconds), float64(st.MemAllocBytes)/(1024*1024))
@@ -484,7 +486,10 @@ func (p *Panel) writePortsTable(b *strings.Builder, st *ipc.StatusData, ports []
 		time.Now().Format("15:04:05"),
 		p.c(ansiCyan, config.FormatLiveRate(st.TotalTxRateBps, unit)),
 		p.c(ansiCyan, config.FormatLiveRate(st.TotalRxRateBps, unit))))
-	if st.Config.Mode == config.ModeRange {
+	if st.ActiveLimitedCnt == 0 {
+		writeln(fmt.Sprintf("  模式: 当前未开启限速 (仅实时监控，活跃监听 %d — 按端口号或 [4] 设置限速后生效)",
+			st.ListeningInRange))
+	} else if st.Config.Mode == config.ModeRange {
 		writeln(fmt.Sprintf("  模式: 全范围 %d-%d (共 %d 端口内核限速生效 | 活跃监听 %d)",
 			st.Config.PortMin, st.Config.PortMax, st.ActiveLimitedCnt, st.ListeningInRange))
 	} else {

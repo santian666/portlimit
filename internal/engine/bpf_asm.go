@@ -249,15 +249,15 @@ func BuildTCProgram(opts TCProgOpts) asm.Instructions {
 		asm.JEq.Imm(asm.R0, 0, "pass"),
 
 		asm.LoadMem(asm.R1, asm.R0, portCfgOffRate, asm.DWord),
-		asm.JLT.Imm(asm.R1, minBPFRateGuard, "pass"), // 0 = unlimited -> fast pass!
 		asm.LoadMem(asm.R2, asm.R0, portCfgOffHorizon, asm.DWord),
-		asm.JEq.Imm(asm.R2, 0, "pass"),
+		asm.JEq.Imm(asm.R2, 0, "pass"), // horizon_ns == 0 -> untracked / SSH -> fast pass!
 		asm.StoreMem(asm.R10, stackRateOff, asm.R1, asm.DWord),
 		asm.StoreMem(asm.R10, stackHorizonOff, asm.R2, asm.DWord),
 	)
 
 	// =========================================================================
-	// Step 6: Look up port_state[port] -> R7, and get monotonic time -> R8.
+	// Step 6: Look up port_state[port] -> R7; handle monitor-only unlimited ports,
+	//         otherwise fetch monotonic time -> R8.
 	// =========================================================================
 	emit(
 		asm.LoadMapPtr(asm.R1, opts.PortStateFD),
@@ -266,6 +266,10 @@ func BuildTCProgram(opts TCProgOpts) asm.Instructions {
 		asm.FnMapLookupElem.Call(),
 		asm.JEq.Imm(asm.R0, 0, "pass"),
 		asm.Mov.Reg(asm.R7, asm.R0), // R7 = struct port_state *state
+
+		// Monitor-only path (rate_bps == 0, horizon_ns == 1): count live bytes without throttling.
+		asm.LoadMem(asm.R2, asm.R10, stackRateOff, asm.DWord),
+		asm.JLT.Imm(asm.R2, minBPFRateGuard, "monitor_only"),
 
 		asm.FnKtimeGetNs.Call(),
 		asm.Mov.Reg(asm.R8, asm.R0), // R8 = now (ns)
@@ -407,6 +411,13 @@ func BuildTCProgram(opts TCProgOpts) asm.Instructions {
 			asm.Return(),
 		)
 	}
+
+	// Monitor-only exit: record passed_bytes for unlimited ports with zero throttling.
+	emit(
+		asm.LoadMem(asm.R1, asm.R6, skbOffLen, asm.Word).WithSymbol("monitor_only"),
+		asm.JEq.Imm(asm.R1, 0, "pass"),
+		asm.AddAtomic.Mem(asm.R7, asm.R1, asm.DWord, portStateOffBytes),
+	)
 
 	// Default pass exit.
 	emit(

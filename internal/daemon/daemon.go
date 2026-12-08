@@ -16,7 +16,7 @@ import (
 )
 
 // Version is injected at build time or defaults here.
-var Version = "1.0.6"
+var Version = "1.0.7"
 
 // rateLimitedLog suppresses repeated identical warning logs to guarantee zero log explosion.
 type rateLimitedLog struct {
@@ -211,9 +211,10 @@ func (d *Daemon) reconcilePorts() {
 	listeningChanged := !sameListeningKeys(d.listening, ports)
 	d.listening = ports
 	var syncErr error
-	// In ModeRange, all PortMin..PortMax ports are pre-programmed in the kernel; skip rebuilding
-	// the 50,001-entry map on steady-state ticks unless config or SSH-protected ports changed!
-	if d.portsDirty || (d.cfg.Mode == config.ModeAuto && listeningChanged) {
+	// In ModeRange with a non-zero default, all PortMin..PortMax ports are pre-programmed;
+	// still re-sync when listening ports change in ModeAuto or when DefaultRateBps == 0
+	// so newly opened unlimited ports get live throughput monitoring (HorizonNs=1, RateBps=0).
+	if d.portsDirty || (listeningChanged && (d.cfg.Mode == config.ModeAuto || d.cfg.DefaultRateBps == 0)) {
 		syncErr = d.applyConfigLocked()
 		if syncErr == nil {
 			d.portsDirty = false
@@ -260,7 +261,8 @@ func (d *Daemon) applyConfigLocked() error {
 	}
 
 	desired := make(map[uint16]engine.PortConfig)
-	if d.cfg.Mode == config.ModeRange {
+	limitedCount := 0
+	if d.cfg.Mode == config.ModeRange && d.cfg.DefaultRateBps > 0 {
 		for p := int(d.cfg.PortMin); p <= int(d.cfg.PortMax); p++ {
 			port := uint16(p)
 			_, isList := d.listening[port]
@@ -270,16 +272,27 @@ func (d *Daemon) applyConfigLocked() error {
 					RateBps:   rate,
 					HorizonNs: config.ComputeHorizonNs(rate, d.cfg.HorizonMs),
 				}
+				limitedCount++
 			}
 		}
 	} else {
-		// Auto-listening mode: apply to every listening port in [PortMin, PortMax].
+		// Auto-listening mode or default unlimited (0): program active listening ports in range.
+		// Unlimited listening ports get RateBps=0, HorizonNs=1 (monitor-only: live speeds with zero throttling).
 		for port := range d.listening {
+			if port < d.cfg.PortMin || port > d.cfg.PortMax {
+				continue
+			}
 			rate := d.cfg.EffectiveRate(port, true, d.sshProtected)
 			if rate > 0 {
 				desired[port] = engine.PortConfig{
 					RateBps:   rate,
 					HorizonNs: config.ComputeHorizonNs(rate, d.cfg.HorizonMs),
+				}
+				limitedCount++
+			} else if !d.sshProtected[port] {
+				desired[port] = engine.PortConfig{
+					RateBps:   0,
+					HorizonNs: 1, // monitor-only, no throttling
 				}
 			}
 		}
@@ -289,17 +302,28 @@ func (d *Daemon) applyConfigLocked() error {
 	for port := range d.cfg.PortOverrides {
 		_, isList := d.listening[port]
 		rate := d.cfg.EffectiveRate(port, isList, d.sshProtected)
+		prev, existed := desired[port]
 		if rate > 0 {
+			if !existed || prev.RateBps == 0 {
+				limitedCount++
+			}
 			desired[port] = engine.PortConfig{
 				RateBps:   rate,
 				HorizonNs: config.ComputeHorizonNs(rate, d.cfg.HorizonMs),
 			}
 		} else {
-			delete(desired, port)
+			if existed && prev.RateBps > 0 {
+				limitedCount--
+			}
+			if isList && !d.sshProtected[port] {
+				desired[port] = engine.PortConfig{RateBps: 0, HorizonNs: 1}
+			} else {
+				delete(desired, port)
+			}
 		}
 	}
 
-	d.activeLimited = len(desired)
+	d.activeLimited = limitedCount
 	return d.eng.SyncPorts(desired)
 }
 

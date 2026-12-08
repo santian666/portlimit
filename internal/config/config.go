@@ -21,8 +21,9 @@ const (
 	DefaultPortMin uint16 = 10000
 	DefaultPortMax uint16 = 60000
 
-	// DefaultRateBytesPerSec is 30 Mbps (3,750,000 bytes/sec = 3.75 MB/s).
-	DefaultRateBytesPerSec uint64 = 3_750_000
+	// DefaultRateBytesPerSec is 0 (unlimited on fresh install; limiting starts only after
+	// the user explicitly configures a speed in the panel or CLI).
+	DefaultRateBytesPerSec uint64 = 0
 
 	// MinNonZeroRateBps prevents accidental self-DoS with ultra-tiny limits.
 	MinNonZeroRateBps uint64 = 10 * 1_000 // 10 KB/s
