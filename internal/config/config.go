@@ -31,9 +31,9 @@ const (
 	// MaxRateBps caps rate at 100 GB/s (800 Gbps).
 	MaxRateBps uint64 = 100 * 1_000_000_000
 
-	DefaultHorizonMs uint32 = 500
-	MinBurstBytes    uint64 = 393216 // 384 KiB minimum burst tolerance (1.5 MiB in 4x EDT mode)
-	MaxHorizonNs     uint64 = 1_000_000_000
+	DefaultHorizonMs uint32 = 800
+	MinBurstBytes    uint64 = 524288        // 512 KiB minimum burst tolerance (absorbs 64KB GRO/GSO & high-RTT bursts)
+	MaxHorizonNs     uint64 = 1_500_000_000 // 1.5s cap (3.0s in 2x EDT mode, always safely inside sch_fq 10s horizon)
 
 	UnitMBps = "MB/s"
 	UnitMbps = "Mbps"
@@ -122,11 +122,11 @@ func (c *Config) Normalize() {
 	default:
 		c.Mode = ModeRange
 	}
-	if c.HorizonMs < 50 {
+	if c.HorizonMs < DefaultHorizonMs {
 		c.HorizonMs = DefaultHorizonMs
 	}
-	if c.HorizonMs > 1000 {
-		c.HorizonMs = 1000
+	if c.HorizonMs > 1500 {
+		c.HorizonMs = 1500
 	}
 	if c.PortOverrides == nil {
 		c.PortOverrides = make(map[uint16]uint64)
@@ -162,6 +162,14 @@ func (c *Config) IsWhitelisted(port uint16) bool {
 // EffectiveRate computes the effective rate (bytes/sec) for a port given active listening state
 // and automatically detected system-protected ports (such as sshd).
 func (c *Config) EffectiveRate(port uint16, isListening bool, autoProtected map[uint16]bool) uint64 {
+	return c.EffectiveRateWithEphemeral(port, isListening, autoProtected, 0, 0)
+}
+
+// EffectiveRateWithEphemeral computes the effective rate while protecting un-listened Linux
+// ephemeral outbound ports (ip_local_port_range, e.g. 32768-60999) from double-throttling
+// sing-box outbound connections and chained SOCKS5 tunnels in ModeRange.
+// Listening proxy ports and explicit user overrides inside the ephemeral range are still limited.
+func (c *Config) EffectiveRateWithEphemeral(port uint16, isListening bool, autoProtected map[uint16]bool, ephMin, ephMax uint16) uint64 {
 	if port == 0 {
 		return 0
 	}
@@ -174,7 +182,13 @@ func (c *Config) EffectiveRate(port uint16, isListening bool, autoProtected map[
 	if port < c.PortMin || port > c.PortMax {
 		return 0
 	}
-	if c.Mode == ModeRange || isListening {
+	if isListening {
+		return c.DefaultRateBps
+	}
+	if c.Mode == ModeRange {
+		if ephMin > 0 && port >= ephMin && port <= ephMax {
+			return 0
+		}
 		return c.DefaultRateBps
 	}
 	return 0

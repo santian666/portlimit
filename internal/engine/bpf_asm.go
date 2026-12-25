@@ -55,6 +55,11 @@ const (
 
 	// Minimum rate guard inside BPF (1024 B/s) to guarantee non-zero divisor to verifier.
 	minBPFRateGuard = 1024
+
+	// TCP small control packet exemption threshold (bytes on Ethernet frame):
+	// Ethernet(14) + QinQ(8) + IPv6(40) + TCP(20..52 incl. timestamps & 3 SACK blocks) <= 114 bytes.
+	// Pure ACKs, SACKs, SYNs, FINs, and RSTs are counted in passed_bytes but NEVER dropped or delayed.
+	tcpControlMaxLen = 120
 )
 
 // TCProgOpts controls code generation for a TC clsact eBPF program.
@@ -256,8 +261,8 @@ func BuildTCProgram(opts TCProgOpts) asm.Instructions {
 	)
 
 	// =========================================================================
-	// Step 6: Look up port_state[port] -> R7; handle monitor-only unlimited ports,
-	//         otherwise fetch monotonic time -> R8.
+	// Step 6: Look up port_state[port] -> R7; fast-path monitor-only ports and
+	//         small TCP control/ACK packets (<= 120B: SYN/FIN/RST/pure ACK/SACK).
 	// =========================================================================
 	emit(
 		asm.LoadMapPtr(asm.R1, opts.PortStateFD),
@@ -267,21 +272,29 @@ func BuildTCProgram(opts TCProgOpts) asm.Instructions {
 		asm.JEq.Imm(asm.R0, 0, "pass"),
 		asm.Mov.Reg(asm.R7, asm.R0), // R7 = struct port_state *state
 
-		// Monitor-only path (rate_bps == 0, horizon_ns == 1): count live bytes without throttling.
-		asm.LoadMem(asm.R2, asm.R10, stackRateOff, asm.DWord),
-		asm.JLT.Imm(asm.R2, minBPFRateGuard, "monitor_only"),
+		// Load skb->len (u32 zero-extended to u64) and persist for accounting.
+		asm.LoadMem(asm.R1, asm.R6, skbOffLen, asm.Word),
+		asm.JEq.Imm(asm.R1, 0, "pass"),
+		asm.StoreMem(asm.R10, stackPktLenOff, asm.R1, asm.DWord),
 
-		asm.FnKtimeGetNs.Call(),
-		asm.Mov.Reg(asm.R8, asm.R0), // R8 = now (ns)
+		// Fast-path 1: monitor-only port (rate_bps == 0, horizon_ns == 1) -> count bytes, zero throttle.
+		asm.LoadMem(asm.R2, asm.R10, stackRateOff, asm.DWord),
+		asm.JLT.Imm(asm.R2, minBPFRateGuard, "count_and_pass"),
+
+		// Fast-path 2: TCP control/ACK packets (<= 120B) NEVER drop and NEVER add pacing delay,
+		// preventing ACK starvation and upload/download mutual stalls.
+		asm.JNE.Imm(asm.R9, ipProtoTCP, "do_schedule"),
+		asm.JLE.Imm(asm.R1, tcpControlMaxLen, "count_and_pass"),
 	)
 
 	// =========================================================================
-	// Step 7: Compute serialization delay = (skb->len * 1_000_000_000) / rate_bps.
+	// Step 7: Fetch monotonic clock -> R8, compute delay = (pkt_len * 1e9) / rate_bps.
 	// =========================================================================
 	emit(
-		asm.LoadMem(asm.R1, asm.R6, skbOffLen, asm.Word), // u32 zero-extended to u64
-		asm.JEq.Imm(asm.R1, 0, "pass"),
-		asm.StoreMem(asm.R10, stackPktLenOff, asm.R1, asm.DWord),
+		asm.FnKtimeGetNs.Call().WithSymbol("do_schedule"),
+		asm.Mov.Reg(asm.R8, asm.R0), // R8 = now (ns)
+
+		asm.LoadMem(asm.R1, asm.R10, stackPktLenOff, asm.DWord),
 		asm.Mul.Imm(asm.R1, 1_000_000_000),
 		asm.LoadMem(asm.R2, asm.R10, stackRateOff, asm.DWord),
 		// Explicit non-zero divisor guard immediately before Div for older verifiers (4.19/5.4).
@@ -290,22 +303,26 @@ func BuildTCProgram(opts TCProgOpts) asm.Instructions {
 	)
 
 	// =========================================================================
-	// Step 8: EDT / GCRA virtual clock scheduling.
-	//   t_base = now (or max(now, skb->tstamp) when EDT is enabled)
-	//   t_next = state->t_last + delay
-	//   if t_next <= t_base:
-	//       state->t_last = t_base
-	//       state->passed_bytes += pkt_len
+	// Step 8: Work-conserving Check-Before-Add EDT / TCP-friendly GCRA+RED.
+	//
+	//   t_base = now (or max(now, skb->tstamp) in EDT egress mode)
+	//   t_old  = state->t_last
+	//   if t_old <= t_base:
+	//       state->t_last = t_base + delay   // idle packet departs immediately (0ms delay)
 	//       return TC_ACT_OK
-	//   queued_ns = t_next - now
-	//   if queued_ns > horizon_ns:
-	//       state->dropped_pkts += 1
-	//       return (egress && UDP) ? TC_ACT_STOLEN : TC_ACT_SHOT
-	//   state->t_last = t_next
-	//   state->passed_bytes += pkt_len
-	//   [if EDT] skb->tstamp = t_next
-	//   [if ECN && queued_ns >= horizon_ns/2] bpf_skb_ecn_set_ce(skb)
-	//   return TC_ACT_OK
+	//   backlog_ns = t_old - t_base          // check debt BEFORE adding delay so 64KB GRO/GSO
+	//                                        // super-packets are NEVER starved by small packets!
+	//
+	//   [EDT egress]:
+	//     hard drop only if backlog_ns > 2 * horizon_ns (always < sch_fq 10s horizon);
+	//     commit state->t_last = t_old + delay; skb->tstamp = t_old; optional ECN at horizon/2.
+	//
+	//   [Ingress & non-EDT GCRA]:
+	//     hard drop if backlog_ns > horizon_ns;
+	//     at [50%..100%] horizon: mark ECN CE if supported;
+	//     at [75%..100%] horizon: for non-ECN TCP, gentle 1/16 (6.25%) early single-packet drop
+	//       while 25% burst headroom remains so subsequent packets PASS and trigger clean
+	//       TCP Fast Retransmit (SACK) instead of tail-drop RTO collapse!
 	// =========================================================================
 	emit(
 		asm.Mov.Reg(asm.R2, asm.R8), // R2 = t_base = now
@@ -324,67 +341,100 @@ func BuildTCProgram(opts TCProgOpts) asm.Instructions {
 	}
 
 	emit(
-		asm.Add.Reg(asm.R3, asm.R1),                  // R3 = t_next = t_last + delay
-		asm.JLE.Reg(asm.R3, asm.R2, "idle_accept"),   // if t_next <= t_base -> idle fast accept
+		asm.JLE.Reg(asm.R3, asm.R2, "idle_accept"), // t_old <= t_base -> idle fast accept
 
-		// Active pacing / bucket zone: t_next > t_base >= now.
-		// Using (t_next - t_base) ensures BBR's own pacing timestamp never causes false drops!
+		// Busy bucket: t_old > t_base >= now.
 		asm.Mov.Reg(asm.R4, asm.R3),
-		asm.Sub.Reg(asm.R4, asm.R2), // R4 = queued_ns = t_next - t_base
+		asm.Sub.Reg(asm.R4, asm.R2), // R4 = backlog_ns = t_old - t_base
 		asm.LoadMem(asm.R5, asm.R10, stackHorizonOff, asm.DWord),
 	)
 
 	if opts.IsEgress && opts.EnableEDT {
-		// In sch_fq EDT mode, packets sit in sch_fq's RB-tree timing wheel (10s kernel horizon)
-		// while Linux TCP TSQ + TCP_NOTSENT_LOWAT automatically backpressure local sockets.
-		// Use 4x horizon (2s-4s, >= 1.5 MiB) before hard drop so even ultra-low limits (1-10 Mbps)
-		// absorb full BBR STARTUP bursts with zero TCP packet drops; keep ECN CE at horizon/2.
+		// EDT mode: allow 2x horizon (1.6s..3.0s) in sch_fq's 10s RB-tree while TSQ backpressures
+		// local TCP sockets losslessly. Stamp skb->tstamp = t_old (guaranteed <= 3.0s < 10s).
 		emit(
-			asm.Mov.Reg(asm.R1, asm.R5),
-			asm.LSh.Imm(asm.R1, 2),
-			asm.JGT.Reg(asm.R4, asm.R1, "over_horizon"),
+			asm.Mov.Reg(asm.R0, asm.R5),
+			asm.LSh.Imm(asm.R0, 1), // 2 * horizon_ns
+			asm.JGT.Reg(asm.R4, asm.R0, "over_horizon"),
+
+			asm.Mov.Reg(asm.R0, asm.R3),
+			asm.Add.Reg(asm.R0, asm.R1), // t_old + delay
+			asm.StoreMem(asm.R7, portStateOffTLast, asm.R0, asm.DWord),
+			asm.StoreMem(asm.R6, skbOffTstamp, asm.R3, asm.DWord), // depart at t_old
+		)
+		if opts.EnableECN {
+			emit(
+				asm.RSh.Imm(asm.R5, 1), // ecn_threshold = horizon_ns / 2
+				asm.JLT.Reg(asm.R4, asm.R5, "count_and_pass"),
+				asm.Mov.Reg(asm.R1, asm.R6),
+				asm.FnSkbEcnSetCe.Call(),
+				asm.JEq.Imm(asm.R0, 0, "count_and_pass"),
+				asm.Mov.Imm(asm.R1, 1),
+				asm.AddAtomic.Mem(asm.R7, asm.R1, asm.DWord, portStateOffECN),
+			)
+		}
+		emit(
+			asm.Ja.Label("count_and_pass"),
 		)
 	} else {
+		// Ingress & non-EDT GCRA: Check-Before-Add + ECN + gentle 1/16 early TCP RED.
 		emit(
 			asm.JGT.Reg(asm.R4, asm.R5, "over_horizon"),
+
+			// Preserve t_new = t_old + delay in callee-saved R8 (now is no longer needed).
+			asm.Mov.Reg(asm.R8, asm.R3),
+			asm.Add.Reg(asm.R8, asm.R1),
+
+			// Green zone (< 50% horizon): accept immediately with zero extra helper calls.
+			asm.Mov.Reg(asm.R0, asm.R5),
+			asm.RSh.Imm(asm.R0, 1),
+			asm.JLT.Reg(asm.R4, asm.R0, "commit_accept"),
 		)
-	}
 
-	emit(
-		// Accepted within horizon: commit t_next & count passed bytes.
-		asm.StoreMem(asm.R7, portStateOffTLast, asm.R3, asm.DWord),
-		asm.LoadMem(asm.R1, asm.R10, stackPktLenOff, asm.DWord),
-		asm.AddAtomic.Mem(asm.R7, asm.R1, asm.DWord, portStateOffBytes),
-	)
+		if opts.EnableECN {
+			// Spill backlog_ns to dead header scratch slot [FP-64] before helper clobbers R4.
+			emit(
+				asm.StoreMem(asm.R10, stackHdrBufOff, asm.R4, asm.DWord),
+				asm.Mov.Reg(asm.R1, asm.R6),
+				asm.FnSkbEcnSetCe.Call(),
+				asm.JEq.Imm(asm.R0, 0, "try_early_red"),
+				asm.Mov.Imm(asm.R1, 1),
+				asm.AddAtomic.Mem(asm.R7, asm.R1, asm.DWord, portStateOffECN),
+				asm.Ja.Label("commit_accept"),
 
-	if opts.IsEgress && opts.EnableEDT {
+				// Not ECN-capable: reload backlog_ns & horizon_ns for gentle early TCP RED.
+				asm.JNE.Imm(asm.R9, ipProtoTCP, "commit_accept").WithSymbol("try_early_red"),
+				asm.LoadMem(asm.R4, asm.R10, stackHdrBufOff, asm.DWord),
+				asm.LoadMem(asm.R5, asm.R10, stackHorizonOff, asm.DWord),
+			)
+		} else {
+			emit(
+				asm.JNE.Imm(asm.R9, ipProtoTCP, "commit_accept"),
+			)
+		}
+
+		// Gentle early single-packet TCP RED at >= 75% horizon (1 in 16 = 6.25% probability).
 		emit(
-			asm.StoreMem(asm.R6, skbOffTstamp, asm.R3, asm.DWord), // skb->tstamp = t_next
+			asm.Mov.Reg(asm.R0, asm.R5),
+			asm.RSh.Imm(asm.R0, 2), // horizon / 4
+			asm.Sub.Reg(asm.R5, asm.R0), // 3/4 * horizon
+			asm.JLT.Reg(asm.R4, asm.R5, "commit_accept"),
+			asm.FnGetPrandomU32.Call(),
+			asm.And.Imm(asm.R0, 15),
+			asm.JEq.Imm(asm.R0, 0, "over_horizon"),
 		)
-	}
 
-	if opts.EnableECN {
 		emit(
-			asm.RSh.Imm(asm.R5, 1), // ecn_threshold = horizon_ns / 2
-			asm.JLT.Reg(asm.R4, asm.R5, "pass"),
-			asm.Mov.Reg(asm.R1, asm.R6),
-			asm.FnSkbEcnSetCe.Call(),
-			asm.JEq.Imm(asm.R0, 0, "pass"), // 0 = non-ECT packet
-			asm.Mov.Imm(asm.R1, 1),
-			asm.AddAtomic.Mem(asm.R7, asm.R1, asm.DWord, portStateOffECN),
+			asm.StoreMem(asm.R7, portStateOffTLast, asm.R8, asm.DWord).WithSymbol("commit_accept"),
+			asm.Ja.Label("count_and_pass"),
 		)
 	}
 
+	// Idle accept: packet departs immediately (0ms delay), charge its wire duration to t_last.
 	emit(
-		asm.Ja.Label("pass"),
-	)
-
-	// Idle accept: update t_last = t_base, count passed bytes, pass without changing tstamp.
-	emit(
-		asm.StoreMem(asm.R7, portStateOffTLast, asm.R2, asm.DWord).WithSymbol("idle_accept"),
-		asm.LoadMem(asm.R1, asm.R10, stackPktLenOff, asm.DWord),
-		asm.AddAtomic.Mem(asm.R7, asm.R1, asm.DWord, portStateOffBytes),
-		asm.Ja.Label("pass"),
+		asm.Add.Reg(asm.R2, asm.R1).WithSymbol("idle_accept"),
+		asm.StoreMem(asm.R7, portStateOffTLast, asm.R2, asm.DWord),
+		asm.Ja.Label("count_and_pass"),
 	)
 
 	// Over horizon drop path.
@@ -412,10 +462,9 @@ func BuildTCProgram(opts TCProgOpts) asm.Instructions {
 		)
 	}
 
-	// Monitor-only exit: record passed_bytes for unlimited ports with zero throttling.
+	// Shared byte-accounting pass exit (used by monitor-only, TCP control, idle, and active accepts).
 	emit(
-		asm.LoadMem(asm.R1, asm.R6, skbOffLen, asm.Word).WithSymbol("monitor_only"),
-		asm.JEq.Imm(asm.R1, 0, "pass"),
+		asm.LoadMem(asm.R1, asm.R10, stackPktLenOff, asm.DWord).WithSymbol("count_and_pass"),
 		asm.AddAtomic.Mem(asm.R7, asm.R1, asm.DWord, portStateOffBytes),
 	)
 

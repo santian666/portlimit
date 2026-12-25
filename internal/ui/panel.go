@@ -208,7 +208,10 @@ func (p *Panel) renderDashboard(st *ipc.StatusData) {
 		config.DirEgress:  "仅出站(用户下载)",
 		config.DirIngress: "仅入站(用户上传)",
 	}[cfg.Direction]
-	modeLabel := "全端口范围模式 (默认: 范围内全部端口立即预限速，无论是否监听)"
+	modeLabel := fmt.Sprintf("全端口范围模式 (自动避开 %d-%d 未监听临时出站口，防止双重限速)", st.EphemeralPortMin, st.EphemeralPortMax)
+	if st.EphemeralPortMin == 0 {
+		modeLabel = "全端口范围模式 (自动避开系统未监听临时出站口，防止双重限速)"
+	}
 	if cfg.Mode == config.ModeAuto {
 		modeLabel = "智能监听模式 (仅对范围内正在监听的代理端口限速)"
 	}
@@ -793,6 +796,11 @@ func PrintDiagnostics(w io.Writer, d *ipc.DiagnosticsData) {
 	fmt.Fprintf(w, "  系统默认队列 : %s\n", d.System.DefaultQdisc)
 	fmt.Fprintf(w, "  sing-box 状态: %v (UDP 出站采用 TC_ACT_STOLEN，不会触发 EPERM/ENOBUFS 断流或刷日志)\n", d.System.SingBoxRunning)
 	fmt.Fprintf(w, "  SSH 保护端口 : %v (自动免限速，防止锁死终端)\n", d.System.SSHProtectedPorts)
+	if d.System.EphemeralPortMin > 0 && d.System.EphemeralPortMax >= d.System.EphemeralPortMin {
+		fmt.Fprintf(w, "  出站临时端口 : %d-%d (未监听端口自动豁免，防止 sing-box/链式SOCKS5 双重限速)\n",
+			d.System.EphemeralPortMin, d.System.EphemeralPortMax)
+	}
+	fmt.Fprintf(w, "  TCP 控制优化 : <=120B 纯ACK/SYN/SACK 永不丢包与延迟 | Check-Before-Add 防GRO大包饿死 | 75%%轻柔RED防RTO\n")
 	fmt.Fprintf(w, "  守护进程占用 : 堆内存 %.2f MB | 系统保留 %.2f MB | 协程数 %d\n",
 		float64(d.MemAllocBytes)/(1024*1024), float64(d.MemSysBytes)/(1024*1024), d.Goroutines)
 	if d.LastError != "" {

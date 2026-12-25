@@ -67,6 +67,8 @@ type StatusData struct {
 	TotalTxRateBps    uint64            `json:"total_tx_rate_bps"`
 	TotalRxRateBps    uint64            `json:"total_rx_rate_bps"`
 	SSHProtectedPorts []uint16          `json:"ssh_protected_ports"`
+	EphemeralPortMin  uint16            `json:"ephemeral_port_min,omitempty"`
+	EphemeralPortMax  uint16            `json:"ephemeral_port_max,omitempty"`
 	Ports             []PortLiveView    `json:"ports"`
 	MemAllocBytes     uint64            `json:"mem_alloc_bytes"`
 	Goroutines        int               `json:"goroutines"`

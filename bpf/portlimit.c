@@ -44,6 +44,7 @@ struct port_state {
 
 static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *)1;
 static uint64_t (*bpf_ktime_get_ns)(void) = (void *)5;
+static uint32_t (*bpf_get_prandom_u32)(void) = (void *)7;
 static int (*bpf_skb_load_bytes)(const void *skb, uint32_t off, void *to, uint32_t len) = (void *)26;
 static int (*bpf_skb_ecn_set_ce)(struct __sk_buff *skb) = (void *)97;
 
@@ -138,49 +139,75 @@ static __always_inline int rate_limit_core(
     if (!st)
         return TC_ACT_OK;
 
-    if (cfg->rate_bps < 1024) {
-        uint64_t mlen = skb->len;
-        if (mlen > 0)
-            __sync_fetch_and_add(&st->passed_bytes, mlen);
-        return TC_ACT_OK;
-    }
-
-    uint64_t now = bpf_ktime_get_ns();
     uint64_t len = skb->len;
     if (len == 0)
         return TC_ACT_OK;
 
+    // Monitor-only unlimited port or TCP small control/ACK packet (<= 120B):
+    // count passed_bytes with zero drop and zero pacing delay.
+    if (cfg->rate_bps < 1024 || (ip_proto == IPPROTO_TCP && len <= 120)) {
+        __sync_fetch_and_add(&st->passed_bytes, len);
+        return TC_ACT_OK;
+    }
+
+    uint64_t now = bpf_ktime_get_ns();
     uint64_t delay = (len * 1000000000ULL) / cfg->rate_bps;
     uint64_t t_base = now;
     if (is_egress && enable_edt && skb->tstamp > t_base)
         t_base = skb->tstamp;
 
-    uint64_t t_next = st->t_last + delay;
-    if (t_next <= t_base) {
-        st->t_last = t_base;
+    uint64_t t_old = st->t_last;
+    if (t_old <= t_base) {
+        st->t_last = t_base + delay;
         __sync_fetch_and_add(&st->passed_bytes, len);
         return TC_ACT_OK;
     }
 
-    uint64_t queued_ns = t_next - t_base;
-    uint64_t drop_horizon_ns = (is_egress && enable_edt) ? (cfg->horizon_ns << 2) : cfg->horizon_ns;
-    if (queued_ns > drop_horizon_ns) {
+    // Check-Before-Add: inspect backlog BEFORE adding this packet's delay so 64KB GRO/GSO
+    // super-packets are never starved by smaller packets.
+    uint64_t backlog_ns = t_old - t_base;
+    if (is_egress && enable_edt) {
+        if (backlog_ns > (cfg->horizon_ns << 1)) {
+            __sync_fetch_and_add(&st->dropped_pkts, 1);
+            if (ip_proto == IPPROTO_UDP)
+                return TC_ACT_STOLEN;
+            return TC_ACT_SHOT;
+        }
+        st->t_last = t_old + delay;
+        skb->tstamp = t_old;
+        if (enable_ecn && backlog_ns >= (cfg->horizon_ns >> 1)) {
+            if (bpf_skb_ecn_set_ce(skb) != 0)
+                __sync_fetch_and_add(&st->ecn_marked, 1);
+        }
+        __sync_fetch_and_add(&st->passed_bytes, len);
+        return TC_ACT_OK;
+    }
+
+    if (backlog_ns > cfg->horizon_ns) {
         __sync_fetch_and_add(&st->dropped_pkts, 1);
         if (is_egress && ip_proto == IPPROTO_UDP)
-            return TC_ACT_STOLEN; // Never propagate ENOBUFS/EPERM to sing-box UDP sockets
+            return TC_ACT_STOLEN;
         return TC_ACT_SHOT;
     }
 
-    st->t_last = t_next;
-    __sync_fetch_and_add(&st->passed_bytes, len);
-
-    if (is_egress && enable_edt)
-        skb->tstamp = t_next;
-
-    if (enable_ecn && queued_ns >= (cfg->horizon_ns >> 1)) {
-        if (bpf_skb_ecn_set_ce(skb) != 0)
+    if (backlog_ns >= (cfg->horizon_ns >> 1)) {
+        int ecn_marked = 0;
+        if (enable_ecn && bpf_skb_ecn_set_ce(skb) != 0) {
             __sync_fetch_and_add(&st->ecn_marked, 1);
+            ecn_marked = 1;
+        }
+        // Gentle early TCP RED (6.25% at >= 75% horizon) for non-ECN packets to trigger
+        // clean Fast Retransmit (SACK) before hitting the hard tail-drop ceiling.
+        if (!ecn_marked && ip_proto == IPPROTO_TCP &&
+            backlog_ns >= (cfg->horizon_ns - (cfg->horizon_ns >> 2))) {
+            if ((bpf_get_prandom_u32() & 15) == 0) {
+                __sync_fetch_and_add(&st->dropped_pkts, 1);
+                return TC_ACT_SHOT;
+            }
+        }
     }
 
+    st->t_last = t_old + delay;
+    __sync_fetch_and_add(&st->passed_bytes, len);
     return TC_ACT_OK;
 }

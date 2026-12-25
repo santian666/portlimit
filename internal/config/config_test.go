@@ -97,6 +97,22 @@ func TestEffectiveRate(t *testing.T) {
 	if got := cfg.EffectiveRate(15000, false, autoProt); got != 0 {
 		t.Errorf("non-listening port 15000 in auto mode must be 0, got %d", got)
 	}
+
+	// Verify ephemeral port protection in ModeRange (prevents sing-box outbound double-limiting).
+	cfg.Mode = ModeRange
+	cfg.PortOverrides[45555] = 1_250_000
+	if got := cfg.EffectiveRateWithEphemeral(15000, false, autoProt, 32768, 60999); got != 3_750_000 {
+		t.Errorf("non-ephemeral port 15000 in range mode must be pre-armed, got %d", got)
+	}
+	if got := cfg.EffectiveRateWithEphemeral(45000, false, autoProt, 32768, 60999); got != 0 {
+		t.Errorf("un-listened ephemeral port 45000 in range mode must be exempted (0), got %d", got)
+	}
+	if got := cfg.EffectiveRateWithEphemeral(45000, true, autoProt, 32768, 60999); got != 3_750_000 {
+		t.Errorf("listening proxy port 45000 inside ephemeral range must still be limited, got %d", got)
+	}
+	if got := cfg.EffectiveRateWithEphemeral(45555, false, autoProt, 32768, 60999); got != 1_250_000 {
+		t.Errorf("explicit override 45555 inside ephemeral range must still apply, got %d", got)
+	}
 }
 
 func TestDefaultFactorySettings(t *testing.T) {
@@ -110,8 +126,17 @@ func TestDefaultFactorySettings(t *testing.T) {
 	if cfg.Mode != ModeRange {
 		t.Fatalf("Mode = %q, want %q", cfg.Mode, ModeRange)
 	}
+	if cfg.HorizonMs != DefaultHorizonMs {
+		t.Fatalf("HorizonMs = %d, want %d", cfg.HorizonMs, DefaultHorizonMs)
+	}
 	if cfg.PortMin != 10000 || cfg.PortMax != 60000 {
 		t.Fatalf("Port range = %d-%d, want 10000-60000", cfg.PortMin, cfg.PortMax)
+	}
+	// Legacy small horizon_ms (250ms) auto-upgrades to DefaultHorizonMs on Normalize.
+	cfg.HorizonMs = 250
+	cfg.Normalize()
+	if cfg.HorizonMs != DefaultHorizonMs {
+		t.Fatalf("legacy HorizonMs 250 should auto-upgrade to %d, got %d", DefaultHorizonMs, cfg.HorizonMs)
 	}
 }
 
@@ -143,16 +168,16 @@ func TestSaveAndLoad(t *testing.T) {
 }
 
 func TestComputeHorizonNs(t *testing.T) {
-	// At 30 MB/s, 250ms = 7.5 MB >> 256 KiB, so returns 250ms.
-	if got := ComputeHorizonNs(30_000_000, 250); got != 250_000_000 {
-		t.Errorf("30MB/s horizon = %d, want 250000000", got)
+	// At 30 MB/s, 800ms = 24 MB >> 512 KiB, so returns 800ms.
+	if got := ComputeHorizonNs(30_000_000, 800); got != 800_000_000 {
+		t.Errorf("30MB/s horizon = %d, want 800000000", got)
 	}
-	// At 500 KB/s, 256 KiB needs ~524ms > 250ms, so extends automatically.
-	if got := ComputeHorizonNs(500_000, 250); got < 500_000_000 || got > MaxHorizonNs {
-		t.Errorf("500KB/s horizon = %d, expected between 500ms and 1s", got)
+	// At 500 KB/s, 512 KiB needs ~1048ms > 800ms, so extends automatically.
+	if got := ComputeHorizonNs(500_000, 800); got < 1_000_000_000 || got > MaxHorizonNs {
+		t.Errorf("500KB/s horizon = %d, expected between 1s and 1.5s", got)
 	}
-	// At very low speed 10 KB/s, capped at 1s.
-	if got := ComputeHorizonNs(10_000, 250); got != MaxHorizonNs {
+	// At very low speed 10 KB/s, capped at MaxHorizonNs (1.5s).
+	if got := ComputeHorizonNs(10_000, 800); got != MaxHorizonNs {
 		t.Errorf("10KB/s horizon = %d, want %d", got, MaxHorizonNs)
 	}
 }

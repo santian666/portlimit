@@ -25,6 +25,7 @@ func TestBuildTCProgramAllVariants(t *testing.T) {
 	allowedBuiltins := map[asm.BuiltinFunc]bool{
 		asm.FnMapLookupElem: true,
 		asm.FnKtimeGetNs:    true,
+		asm.FnGetPrandomU32: true,
 		asm.FnSkbLoadBytes:  true,
 		asm.FnSkbEcnSetCe:   true,
 	}
@@ -77,6 +78,7 @@ func TestBuildTCProgramAllVariants(t *testing.T) {
 			// 2. Verify every instruction has valid opcode, stack bounds [-64, 0), and alignment.
 			seenReturn := false
 			seenECNCall := false
+			seenPrandomCall := false
 			seenTstampWrite := false
 			for i, ins := range insns {
 				if ins.OpCode == asm.InvalidOpCode {
@@ -87,6 +89,9 @@ func TestBuildTCProgramAllVariants(t *testing.T) {
 				}
 				if ins.IsBuiltinCall() && asm.BuiltinFunc(ins.Constant) == asm.FnSkbEcnSetCe {
 					seenECNCall = true
+				}
+				if ins.IsBuiltinCall() && asm.BuiltinFunc(ins.Constant) == asm.FnGetPrandomU32 {
+					seenPrandomCall = true
 				}
 				if ins.OpCode.Class().IsStore() && ins.Dst == asm.R6 && ins.Offset == skbOffTstamp {
 					seenTstampWrite = true
@@ -114,6 +119,11 @@ func TestBuildTCProgramAllVariants(t *testing.T) {
 			wantTstamp := tc.opts.IsEgress && tc.opts.EnableEDT
 			if wantTstamp != seenTstampWrite {
 				t.Fatalf("wantTstamp=%v but seenTstampWrite=%v", wantTstamp, seenTstampWrite)
+			}
+			// Early RED (prandom) must be present ONLY in non-EDT programs (ingress & non-EDT egress).
+			wantPrandom := !wantTstamp
+			if wantPrandom != seenPrandomCall {
+				t.Fatalf("wantPrandom=%v but seenPrandomCall=%v", wantPrandom, seenPrandomCall)
 			}
 
 			// 3. Verify all jump targets exist and strictly jump forward (loop-free guarantee).
@@ -196,7 +206,7 @@ func verifyRegisterLiveness(t *testing.T, insns asm.Instructions, symIdx map[str
 				if !has(mask, asm.R1) {
 					t.Fatalf("pc=%d FnSkbEcnSetCe missing R1", cur.pc)
 				}
-			case asm.FnKtimeGetNs:
+			case asm.FnKtimeGetNs, asm.FnGetPrandomU32:
 				// takes no args
 			}
 			// Helper clobbers R1..R5 and writes return value to R0.

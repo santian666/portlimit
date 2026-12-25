@@ -31,12 +31,29 @@ type NICInfo struct {
 
 // SystemInfo summarizes kernel & network stack state for diagnostics.
 type SystemInfo struct {
-	KernelVersion     string    `json:"kernel_version"`
-	CongestionControl string    `json:"congestion_control"`
-	DefaultQdisc      string    `json:"default_qdisc"`
-	SingBoxRunning    bool      `json:"singbox_running"`
-	SSHProtectedPorts []uint16  `json:"ssh_protected_ports"`
-	NICs              []NICInfo `json:"nics"`
+	KernelVersion      string    `json:"kernel_version"`
+	CongestionControl  string    `json:"congestion_control"`
+	DefaultQdisc       string    `json:"default_qdisc"`
+	EphemeralPortMin   uint16    `json:"ephemeral_port_min"`
+	EphemeralPortMax   uint16    `json:"ephemeral_port_max"`
+	SingBoxRunning     bool      `json:"singbox_running"`
+	SSHProtectedPorts  []uint16  `json:"ssh_protected_ports"`
+	NICs               []NICInfo `json:"nics"`
+}
+
+// ParseLocalPortRange parses /proc/sys/net/ipv4/ip_local_port_range (e.g. "32768\t60999").
+// Falls back to Linux defaults (32768, 60999) if malformed.
+func ParseLocalPortRange(raw string) (uint16, uint16) {
+	fields := strings.Fields(raw)
+	if len(fields) < 2 {
+		return 32768, 60999
+	}
+	p1, err1 := strconv.Atoi(fields[0])
+	p2, err2 := strconv.Atoi(fields[1])
+	if err1 != nil || err2 != nil || p1 < 1024 || p2 > 65535 || p1 > p2 {
+		return 32768, 60999
+	}
+	return uint16(p1), uint16(p2)
 }
 
 // IsLoopbackHex checks whether a /proc/net/{tcp,tcp6,udp,udp6} hex address is loopback.

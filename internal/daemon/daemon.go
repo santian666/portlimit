@@ -16,7 +16,7 @@ import (
 )
 
 // Version is injected at build time or defaults here.
-var Version = "1.0.7"
+var Version = "1.0.8"
 
 // rateLimitedLog suppresses repeated identical warning logs to guarantee zero log explosion.
 type rateLimitedLog struct {
@@ -64,6 +64,8 @@ type Daemon struct {
 	startedAt     time.Time
 	listening     map[uint16]*discovery.ListeningPort
 	sshProtected  map[uint16]bool
+	ephMin        uint16
+	ephMax        uint16
 	portsDirty    bool
 	activeLimited  int
 	snapshots      map[uint16]*counterSnapshot
@@ -81,6 +83,8 @@ func New(configPath, socketPath string, eng engine.Engine) (*Daemon, error) {
 	}
 	cfg.Normalize()
 
+	ephMin, ephMax := discovery.ReadLocalPortRange()
+
 	return &Daemon{
 		configPath:   configPath,
 		socketPath:   socketPath,
@@ -89,6 +93,8 @@ func New(configPath, socketPath string, eng engine.Engine) (*Daemon, error) {
 		startedAt:    time.Now(),
 		listening:    make(map[uint16]*discovery.ListeningPort),
 		sshProtected: discovery.DetectSSHProtectedPorts(),
+		ephMin:       ephMin,
+		ephMax:       ephMax,
 		portsDirty:   true,
 		snapshots:    make(map[uint16]*counterSnapshot),
 		warnLog:      newRateLimitedLog(10 * time.Minute),
@@ -126,10 +132,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// Adaptive sampling:
 	// - Counter ticker runs at 1s while a user is actively viewing the panel/CLI (within last 15s),
 	//   and relaxes to 3s when idle so background CPU stays near 0%.
-	// - Listening-port discovery runs every 5s (separate from counter sampling).
+	// - Listening-port discovery runs every 2s so newly opened proxy ports (including inside
+	//   32768-60999) are armed almost immediately while un-listened ephemeral ports stay exempt.
 	// - NIC / qdisc self-heal runs every 30s.
 	counterTicker := time.NewTicker(1 * time.Second)
-	portTicker := time.NewTicker(5 * time.Second)
+	portTicker := time.NewTicker(2 * time.Second)
 	nicTicker := time.NewTicker(30 * time.Second)
 	defer counterTicker.Stop()
 	defer portTicker.Stop()
@@ -183,10 +190,13 @@ func (d *Daemon) reconcileNICs() {
 	}
 
 	sshProt := discovery.DetectSSHProtectedPorts()
+	ephMin, ephMax := discovery.ReadLocalPortRange()
 
 	d.mu.Lock()
-	if !sameBoolMap(d.sshProtected, sshProt) {
+	if !sameBoolMap(d.sshProtected, sshProt) || d.ephMin != ephMin || d.ephMax != ephMax {
 		d.sshProtected = sshProt
+		d.ephMin = ephMin
+		d.ephMax = ephMax
 		d.portsDirty = true
 	}
 	err = d.eng.SyncNICs(nics)
@@ -211,10 +221,9 @@ func (d *Daemon) reconcilePorts() {
 	listeningChanged := !sameListeningKeys(d.listening, ports)
 	d.listening = ports
 	var syncErr error
-	// In ModeRange with a non-zero default, all PortMin..PortMax ports are pre-programmed;
-	// still re-sync when listening ports change in ModeAuto or when DefaultRateBps == 0
-	// so newly opened unlimited ports get live throughput monitoring (HorizonNs=1, RateBps=0).
-	if d.portsDirty || (listeningChanged && (d.cfg.Mode == config.ModeAuto || d.cfg.DefaultRateBps == 0)) {
+	// Re-sync whenever config/SSH/ephemeral bounds changed OR the listening port set changed
+	// (SyncPorts diffs against shadowCfg so steady-state ticks do 0 syscalls, and adding 1 port does 1 syscall).
+	if d.portsDirty || listeningChanged {
 		syncErr = d.applyConfigLocked()
 		if syncErr == nil {
 			d.portsDirty = false
@@ -266,7 +275,7 @@ func (d *Daemon) applyConfigLocked() error {
 		for p := int(d.cfg.PortMin); p <= int(d.cfg.PortMax); p++ {
 			port := uint16(p)
 			_, isList := d.listening[port]
-			rate := d.cfg.EffectiveRate(port, isList, d.sshProtected)
+			rate := d.cfg.EffectiveRateWithEphemeral(port, isList, d.sshProtected, d.ephMin, d.ephMax)
 			if rate > 0 {
 				desired[port] = engine.PortConfig{
 					RateBps:   rate,
@@ -282,7 +291,7 @@ func (d *Daemon) applyConfigLocked() error {
 			if port < d.cfg.PortMin || port > d.cfg.PortMax {
 				continue
 			}
-			rate := d.cfg.EffectiveRate(port, true, d.sshProtected)
+			rate := d.cfg.EffectiveRateWithEphemeral(port, true, d.sshProtected, d.ephMin, d.ephMax)
 			if rate > 0 {
 				desired[port] = engine.PortConfig{
 					RateBps:   rate,
@@ -301,7 +310,7 @@ func (d *Daemon) applyConfigLocked() error {
 	// Always apply explicit per-port overrides (even if outside range or not yet listening).
 	for port := range d.cfg.PortOverrides {
 		_, isList := d.listening[port]
-		rate := d.cfg.EffectiveRate(port, isList, d.sshProtected)
+		rate := d.cfg.EffectiveRateWithEphemeral(port, isList, d.sshProtected, d.ephMin, d.ephMax)
 		prev, existed := desired[port]
 		if rate > 0 {
 			if !existed || prev.RateBps == 0 {
@@ -644,7 +653,7 @@ func (d *Daemon) buildStatus() *ipc.StatusData {
 			CustomOverride: isOverride,
 			Whitelisted:    d.cfg.IsWhitelisted(p),
 			SSHProtected:   d.sshProtected[p],
-			EffectiveRate:  d.cfg.EffectiveRate(p, isList, d.sshProtected),
+			EffectiveRate:  d.cfg.EffectiveRateWithEphemeral(p, isList, d.sshProtected, d.ephMin, d.ephMax),
 		}
 		if lp != nil {
 			v.TCP = lp.TCP
@@ -682,6 +691,8 @@ func (d *Daemon) buildStatus() *ipc.StatusData {
 		TotalTxRateBps:    totalTx,
 		TotalRxRateBps:    totalRx,
 		SSHProtectedPorts: sshList,
+		EphemeralPortMin:  d.ephMin,
+		EphemeralPortMax:  d.ephMax,
 		Ports:             views,
 		MemAllocBytes:     ms.Alloc,
 		Goroutines:        runtime.NumGoroutine(),

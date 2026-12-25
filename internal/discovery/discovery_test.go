@@ -97,3 +97,15 @@ func TestShouldSyncNICRootToFQ(t *testing.T) {
 		t.Error("expected fq, cake, fq_pie NOT to be overwritten")
 	}
 }
+
+func TestParseLocalPortRange(t *testing.T) {
+	if lo, hi := ParseLocalPortRange("32768\t60999\n"); lo != 32768 || hi != 60999 {
+		t.Errorf("got %d-%d, want 32768-60999", lo, hi)
+	}
+	if lo, hi := ParseLocalPortRange("10000 65000"); lo != 10000 || hi != 65000 {
+		t.Errorf("got %d-%d, want 10000-65000", lo, hi)
+	}
+	if lo, hi := ParseLocalPortRange("invalid"); lo != 32768 || hi != 60999 {
+		t.Errorf("fallback got %d-%d, want 32768-60999", lo, hi)
+	}
+}

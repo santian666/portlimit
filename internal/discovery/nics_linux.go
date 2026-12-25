@@ -394,12 +394,18 @@ func replaceRootQdisc(linkIndex int, qdiscType string) error {
 	return netlink.QdiscReplace(q)
 }
 
+// ReadLocalPortRange reads the kernel's ephemeral outbound port range (ip_local_port_range).
+func ReadLocalPortRange() (uint16, uint16) {
+	return ParseLocalPortRange(readSysctl("/proc/sys/net/ipv4/ip_local_port_range"))
+}
+
 // CollectSystemInfo gathers kernel, BBR, qdisc, sing-box, SSH, and NIC info for diagnostics.
 func CollectSystemInfo(explicitNICs []string) SystemInfo {
 	var info SystemInfo
 	info.KernelVersion = readKernelVersion()
 	info.CongestionControl = readSysctl("/proc/sys/net/ipv4/tcp_congestion_control")
 	info.DefaultQdisc = readSysctl("/proc/sys/net/core/default_qdisc")
+	info.EphemeralPortMin, info.EphemeralPortMax = ReadLocalPortRange()
 	info.SingBoxRunning = isProcessRunning("sing-box")
 
 	prot := DetectSSHProtectedPorts()
